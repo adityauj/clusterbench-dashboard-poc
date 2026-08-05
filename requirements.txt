@@ -1,0 +1,5 @@
+streamlit==1.61.0
+duckdb==1.5.5
+plotly==6.9.0
+pandas==3.0.5
+pytest==9.1.1

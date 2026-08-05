@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Data files — regenerated/ingested, not source. Too large for git (scheduler.db ~150MB).
+*.db
+*.db-wal
+*.db-shm
+
+# subagent-driven-development scratch (progress ledger, review packages)
+.superpowers/
