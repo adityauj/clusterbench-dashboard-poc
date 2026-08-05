@@ -1,0 +1,8 @@
+[server]
+# Headless skips Streamlit's first-run email prompt (which blocks startup) and
+# does not try to auto-open a browser — unreliable under WSL. Open the printed
+# Local URL yourself.
+headless = true
+
+[browser]
+gatherUsageStats = false
