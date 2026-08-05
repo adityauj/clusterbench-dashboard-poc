@@ -3,3 +3,15 @@ duckdb==1.5.5
 plotly==6.9.0
 pandas==3.0.5
 pytest==9.1.1
+
+# Transitive pin, not a direct dependency. Streamlit 1.61.0 requires starlette
+# without an upper bound, but its gzip middleware subclasses starlette's
+# GZipResponder and calls it without `thread_minimum_size`, which starlette
+# 1.4.0 made a required keyword-only argument. Installing latest starlette
+# therefore makes every browser request fail with HTTP 500:
+#   TypeError: GZipResponder.__init__() missing 1 required keyword-only
+#   argument: 'thread_minimum_size'
+# Only browsers hit it -- the middleware path is gated on `Accept-Encoding:
+# gzip`, which curl omits by default, so a plain curl healthcheck returns 200
+# while the app is completely broken in a browser.
+starlette==1.3.1

@@ -6,8 +6,10 @@ PORT ?= 8501
 # every source file so syntax errors surface without starting the app.
 SOURCES := app.py config.py db.py charts.py filters.py views/distributions.py
 
+SMOKE_PORT ?= 8599
+
 .DEFAULT_GOAL := all
-.PHONY: all test serve check install clean help
+.PHONY: all test serve smoke check install clean help
 
 all: check test ## Byte-compile the sources, then run the tests
 
@@ -16,6 +18,35 @@ test: ## Run the test suite
 
 serve: ## Start the dashboard (override the port with PORT=8600)
 	$(PY) -m streamlit run app.py --server.port $(PORT)
+
+# Probes /_stcore/health WITH Accept-Encoding: gzip. Both halves matter:
+#   - gzip header: the middleware only runs on gzip-accepting requests, and
+#     curl omits the header by default.
+#   - /_stcore/ path: SelectiveGZipMiddleware deliberately bypasses gzip for
+#     `/` and `/static/*`, so those return 200 even when the app is broken.
+# A starlette/streamlit gzip incompatibility shows up here as HTTP 500 while
+# the front page still looks fine to a naive healthcheck.
+# Kill by captured PID, not `pkill -f`: make's own recipe shell has the whole
+# recipe (including this command line) in its argv, so a pattern kill matches
+# and terminates the recipe itself.
+smoke: ## Boot the server and verify it serves a browser-style request
+	@$(PY) -m streamlit run app.py --server.port $(SMOKE_PORT) > /tmp/smoke-$(SMOKE_PORT).log 2>&1 & \
+	    pid=$$!; \
+	    echo "waiting for server (pid $$pid)..."; \
+	    code=""; \
+	    for i in $$(seq 1 30); do \
+	        sleep 1; \
+	        code=$$(curl -s -H 'Accept-Encoding: gzip' -o /dev/null -w '%{http_code}' \
+	                http://localhost:$(SMOKE_PORT)/_stcore/health 2>/dev/null); \
+	        case "$$code" in 200|5*) break;; esac; \
+	    done; \
+	    kill $$pid 2>/dev/null; wait $$pid 2>/dev/null; \
+	    if [ "$$code" = "200" ]; then \
+	        echo "smoke OK: HTTP 200 for a gzip-accepting request"; \
+	    else \
+	        echo "smoke FAILED: got HTTP '$$code'"; \
+	        echo "--- server log ---"; cat /tmp/smoke-$(SMOKE_PORT).log; exit 1; \
+	    fi
 
 check: ## Byte-compile every source file to catch syntax errors
 	$(PY) -m py_compile $(SOURCES)
