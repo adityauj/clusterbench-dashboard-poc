@@ -6,3 +6,9 @@ headless = true
 
 [browser]
 gatherUsageStats = false
+
+# Light is the default regardless of the viewer's OS preference. Streamlit's
+# own Settings dialog can still override it per user, which is what "by
+# default" means here. Charts set template="plotly_white" to match.
+[theme]
+base = "light"
