@@ -23,8 +23,10 @@ def render():
     is no sidebar that could survive independently of the page body.
     """
     try:
-        all_partitions = db.get_all_partitions()
-        all_benchmarks = db.get_all_benchmarks()
+        all_partitions = db.get_partitions("no_cap")
+        all_benchmarks = db.get_benchmarks("no_cap", tuple(
+            st.session_state.get(PARTITION_KEY, [])
+        ))
     except duckdb.Error:
         logging.exception("Failed to read results.db for the filter widgets")
         all_partitions = []

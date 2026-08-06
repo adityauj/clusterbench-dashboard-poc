@@ -7,33 +7,49 @@ import streamlit as st
 
 import db
 
+# Column order matches the CREATE TABLE below, which in turn follows the real
+# results.db ordering for the columns the dashboard reads.
 FIXTURE_ROWS_SQL = """
     INSERT INTO results VALUES
-    ('a100', 'a0121', 'HPL', 1735689600, 100.0, 2000.0, 300.0, 50.0, 60.0, NULL, NULL),
-    ('a40',  'a0221', 'HPL', 1735689600, 110.0, 2100.0, 310.0, 55.0, 61.0, NULL, NULL),
-    ('h100', 'h22-04', 'GPU_STREAM', 0, 200.0, 1500.0, 400.0, 80.0, 70.0, NULL, NULL),
-    ('h100', 'h22-05', 'GPU_STREAM', 1735689600, 999.0, 1500.0, 999.0, 999.0, 999.0, 0, 600),
-    ('multinode', 'f0122,f0123', 'OSU', 1735689600, 50.0, 1200.0, 250.0, 40.0, 55.0, NULL, NULL),
-    ('cpu', 'h9999', 'STREAM', 1735689600, 1.0, 1.0, 1.0, 1.0, 1.0, 0, NULL)
+    -- NULL era: the collector left both cap columns NULL. Uncapped.
+    ('a100', 'a0121', 'HPL', '', 1735689600, 1000.0, 100.0, 2000.0, 300.0, 50.0, 60.0, NULL, NULL),
+    ('a40', 'a0221', 'HPL', '', 1735689600, 1000.0, 110.0, 2100.0, 310.0, 55.0, 61.0, NULL, NULL),
+    -- Uncapped and epoch_timestamp = 0: included only when no date bound is set.
+    ('h100', 'h22-04', 'GPU_STREAM', 'GPU0', 0, 0.0, 200.0, 1500.0, 400.0, 80.0, 70.0, NULL, NULL),
+    -- Zero-cap era: the collector writes 0 into both columns. Also uncapped.
+    ('cpu', 'h9999', 'STREAM', '', 1735689600, 2000.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0, 0),
+    ('multinode', 'f0122,f0123', 'OSU', '', 1735689600, 3000.0, 50.0, 1200.0, 250.0, 40.0, 55.0, 0, 0),
+    -- Genuinely capped. Two GPUs reporting at one timestamp on h22-05.
+    ('h100', 'h22-05', 'GPU_STREAM', 'GPU0', 1735689600, 4000.0, 999.0, 1500.0, 999.0, 999.0, 999.0, 0, 600),
+    ('h100', 'h22-05', 'GPU_STREAM', 'GPU1', 1735689600, 4000.0, 998.0, 1500.0, 998.0, 998.0, 998.0, 0, 600),
+    ('h100', 'h22-06', 'GPU_DGEMM', 'GPU0', 1735689600, 4000.0, 500.0, 1400.0, 450.0, 0.0, 65.0, 0, 300),
+    -- A partition that only ever appears capped: it must never reach a
+    -- no_cap option list.
+    ('preempt', 'p001', 'GPU_DGEMM', 'GPU0', 1735689600, 4000.0, 300.0, 1300.0, 400.0, 0.0, 64.0, 0, 700)
 """
 
 
 def _write_fixture_db(path):
-    """Creates a fixture DuckDB *file* (not :memory:) with the 6 standard rows.
+    """Creates a fixture DuckDB *file* (not :memory:) with the standard rows.
 
     A file is required (not an in-memory connection passed by argument)
-    because get_all_partitions/get_all_benchmarks/get_filtered_rows no
-    longer take a connection parameter -- each opens its own short-lived
-    connection from db.RESULTS_DB_PATH (see Fix 1). Tests point that path at
-    this file instead.
+    because the query functions no longer take a connection parameter -- each
+    opens its own short-lived connection from db.RESULTS_DB_PATH. Tests point
+    that path at this file instead.
+
+    The schema carries gpu_id and uptime_seconds, which the real table has and
+    the new pages read. It is still a subset of the real table: job_id,
+    sub_job_id and the two energy columns are not read by any page.
     """
     setup_con = duckdb.connect(str(path))
     try:
         setup_con.execute("""
             CREATE TABLE results (
                 partition VARCHAR, node_name VARCHAR, benchmark_name VARCHAR,
-                epoch_timestamp BIGINT, benchmark_score DOUBLE, avg_freq_mhz DOUBLE,
-                total_power_w DOUBLE, total_power_mem_w DOUBLE, temperature_c DOUBLE,
+                gpu_id VARCHAR, epoch_timestamp BIGINT, uptime_seconds DOUBLE,
+                benchmark_score DOUBLE, avg_freq_mhz DOUBLE,
+                total_power_w DOUBLE, total_power_mem_w DOUBLE,
+                temperature_c DOUBLE,
                 cpu_power_cap INTEGER, gpu_power_cap INTEGER
             )
         """)
@@ -44,12 +60,10 @@ def _write_fixture_db(path):
 
 @pytest.fixture(autouse=True)
 def _clear_caches():
-    # get_filtered_rows/get_all_partitions/get_all_benchmarks are
-    # cached by st.cache_data, keyed only on their (now connection-free)
+    # Every query function is cached by st.cache_data, keyed only on its
     # arguments. Without clearing between tests, two tests calling the same
-    # function with the same arguments (e.g. the same partitions/
-    # benchmarks tuple) would silently share a cache entry even though each
-    # test points db.RESULTS_DB_PATH at a different fixture database.
+    # function with the same arguments would silently share a cache entry even
+    # though each points db.RESULTS_DB_PATH at a different fixture database.
     st.cache_data.clear()
     yield
 
@@ -65,10 +79,6 @@ def con(tmp_path, monkeypatch):
     functions look up the bare name `RESULTS_DB_PATH` in their enclosing
     module's globals at call time (not at def time), this monkeypatch is
     picked up by every call made during the test.
-
-    Named `con` (rather than e.g. `db_path`) to keep the diff against the
-    pre-Fix-1 fixture/tests minimal -- callers no longer pass its return
-    value anywhere, they just depend on it for setup.
     """
     path = tmp_path / "fixture.duckdb"
     _write_fixture_db(path)
@@ -76,31 +86,153 @@ def con(tmp_path, monkeypatch):
     return path
 
 
-def test_get_all_partitions(con):
-    # Baseline rows only: the a100/a40 HPL rows, the uncapped h100 GPU_STREAM
-    # row, and the multinode OSU row. Sorted, flat, no cluster grouping.
-    result = db.get_all_partitions()
-    assert result == ["a100", "a40", "h100", "multinode"]
+# --- the cap predicate ---
 
 
-def test_get_all_partitions_excludes_entirely_power_capped_partition(con):
-    """The 'cpu' partition's only fixture row is power-capped (cpu_power_cap=0),
-    so the baseline filter must keep it out of the options list entirely."""
-    result = db.get_all_partitions()
-    assert "cpu" not in result
+def test_no_cap_includes_the_null_era(con):
+    df = db.get_rows("no_cap", ("a100",), ("HPL",))
+    assert len(df) == 1
+    assert df.iloc[0]["node_name"] == "a0121"
 
 
-def test_get_all_benchmarks(con):
-    # GPU_STREAM row with a non-null power cap is excluded by the baseline filter,
-    # but GPU_STREAM still appears because one other GPU_STREAM row is uncapped.
-    result = db.get_all_benchmarks()
-    assert result == ["GPU_STREAM", "HPL", "OSU"]
+def test_no_cap_includes_the_zero_cap_era(con):
+    """The collector switched from leaving the cap columns NULL to writing 0.
+    A run at (0, 0) draws full power and scores like an uncapped run, so it is
+    uncapped data; filtering on `cpu_power_cap IS NULL` alone hid it."""
+    df = db.get_rows("no_cap", ("cpu",), ("STREAM",))
+    assert len(df) == 1
+    assert df.iloc[0]["cpu_power_cap"] == 0
+    assert df.iloc[0]["gpu_power_cap"] == 0
 
 
-def test_get_all_benchmarks_excludes_entirely_power_capped_benchmark(con):
-    """Verify benchmark with only power-capped rows is excluded by cpu_power_cap filter."""
-    result = db.get_all_benchmarks()
-    assert "STREAM" not in result
+def test_no_cap_excludes_a_real_power_cap(con):
+    df = db.get_rows("no_cap", ("h100",), ("GPU_STREAM",))
+    # h22-05's two capped rows are out; only the uncapped h22-04 row is left.
+    assert list(df["node_name"]) == ["h22-04"]
+
+
+def test_capped_selects_only_rows_with_a_positive_gpu_cap(con):
+    df = db.get_rows("capped", ("h100",), ("GPU_STREAM",))
+    assert len(df) == 2
+    assert set(df["gpu_power_cap"]) == {600}
+
+
+def test_unknown_cap_mode_is_rejected(con):
+    with pytest.raises(ValueError):
+        db.get_rows("baseline", ("a100",), ("HPL",))
+
+
+# --- get_rows ---
+
+
+def test_get_rows_requires_non_empty_selection(con):
+    with pytest.raises(ValueError):
+        db.get_rows("no_cap", (), ("HPL",))
+    with pytest.raises(ValueError):
+        db.get_rows("no_cap", ("a100",), ())
+
+
+def test_get_rows_returns_every_column_the_pages_read(con):
+    df = db.get_rows("no_cap", ("a100",), ("HPL",))
+    assert list(df.columns) == [
+        "partition", "node_name", "benchmark_name", "gpu_id",
+        "epoch_timestamp", "uptime_seconds",
+        "benchmark_score", "avg_freq_mhz", "total_power_w",
+        "total_power_mem_w", "temperature_c",
+        "cpu_power_cap", "gpu_power_cap",
+    ]
+
+
+def test_get_rows_filters_by_node(con):
+    df = db.get_rows("no_cap", ("a100", "a40"), ("HPL",), nodes=("a0121",))
+    assert list(df["node_name"]) == ["a0121"]
+
+
+def test_get_rows_filters_by_power_cap(con):
+    df = db.get_rows("capped", ("h100",), ("GPU_DGEMM", "GPU_STREAM"),
+                     power_caps=(300,))
+    assert list(df["node_name"]) == ["h22-06"]
+
+
+def test_get_rows_handles_multiple_partitions(con):
+    df = db.get_rows("no_cap", ("a100", "a40"), ("HPL",))
+    assert sorted(df["partition"]) == ["a100", "a40"]
+
+
+def test_get_rows_returns_no_cluster_column(con):
+    # The derived cluster column is gone: partition alone identifies the
+    # machine group now, and the single-letter cluster was the confusing part.
+    df = db.get_rows("no_cap", ("multinode",), ("OSU",))
+    assert len(df) == 1
+    assert "cluster" not in df.columns
+
+
+# --- epoch_timestamp = 0 ---
+
+
+def test_epoch_zero_included_when_no_date_filter(con):
+    df = db.get_rows("no_cap", ("h100",), ("GPU_STREAM",))
+    assert list(df["epoch_timestamp"]) == [0]
+
+
+def test_epoch_zero_excluded_when_both_bounds_set(con):
+    df = db.get_rows("no_cap", ("h100",), ("GPU_STREAM",),
+                     date_from=date(2025, 1, 1), date_to=date(2025, 12, 31))
+    assert len(df) == 0
+
+
+def test_epoch_zero_excluded_when_only_date_to_set(con):
+    # Regression test: with no lower bound, epoch_timestamp=0 trivially
+    # satisfies `epoch_timestamp <= date_to`, so it must be excluded explicitly.
+    df = db.get_rows("no_cap", ("h100",), ("GPU_STREAM",),
+                     date_to=date(2025, 12, 31))
+    assert len(df) == 0
+
+
+def test_epoch_zero_excluded_when_only_date_from_set(con):
+    df = db.get_rows("no_cap", ("h100",), ("GPU_STREAM",),
+                     date_from=date(2025, 1, 1))
+    assert len(df) == 0
+
+
+def test_epoch_zero_rule_applies_in_capped_mode_too(con):
+    """The Powercap page is the only page that will ever see epoch-zero rows,
+    so the rule cannot live only on the no_cap path."""
+    con2 = duckdb.connect(str(con))
+    try:
+        con2.execute("""
+            INSERT INTO results VALUES
+            ('h100', 'h22-07', 'GPU_STREAM', 'GPU0', 0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0, 600)
+        """)
+    finally:
+        con2.close()
+    st.cache_data.clear()
+
+    unbounded = db.get_rows("capped", ("h100",), ("GPU_STREAM",))
+    assert 0 in list(unbounded["epoch_timestamp"])
+
+    bounded = db.get_rows("capped", ("h100",), ("GPU_STREAM",),
+                          date_from=date(2025, 1, 1))
+    assert 0 not in list(bounded["epoch_timestamp"])
+
+
+def test_real_row_survives_a_date_to_only_filter(con):
+    df = db.get_rows("no_cap", ("a100",), ("HPL",), date_to=date(2025, 1, 2))
+    assert list(df["epoch_timestamp"]) == [1735689600]
+
+
+def test_real_row_survives_a_date_from_only_filter(con):
+    df = db.get_rows("no_cap", ("a100",), ("HPL",), date_from=date(2025, 1, 1))
+    assert list(df["epoch_timestamp"]) == [1735689600]
+
+
+def test_real_row_survives_both_bounds(con):
+    df = db.get_rows("no_cap", ("a100",), ("HPL",),
+                     date_from=date(2025, 1, 1), date_to=date(2025, 1, 2))
+    assert list(df["epoch_timestamp"]) == [1735689600]
+
+
+# --- date range validation ---
 
 
 def test_is_valid_date_range_accepts_open_ended():
@@ -117,91 +249,17 @@ def test_is_valid_date_range_accepts_equal_bounds():
     assert db.is_valid_date_range(date(2026, 1, 1), date(2026, 1, 1)) is True
 
 
-def test_get_filtered_rows_requires_non_empty_selection(con):
-    with pytest.raises(ValueError):
-        db.get_filtered_rows((), ("HPL",), None, None)
+# --- date bounds are UTC, independent of host timezone ---
 
 
-def test_get_filtered_rows_excludes_power_capped_rows(con):
-    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), None, None)
-    # 2 h100/GPU_STREAM rows exist; the one with gpu_power_cap=600 must be excluded.
-    assert len(df) == 1
-    assert df.iloc[0]["benchmark_score"] == 200.0
-
-
-def test_get_filtered_rows_includes_epoch_zero_when_no_date_filter(con):
-    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), None, None)
-    assert list(df["epoch_timestamp"]) == [0]
-
-
-def test_get_filtered_rows_excludes_epoch_zero_when_date_filter_set(con):
-    df = db.get_filtered_rows(
-        ("h100",), ("GPU_STREAM",), date(2025, 1, 1), date(2025, 12, 31)
-    )
-    assert len(df) == 0
-
-
-def test_get_filtered_rows_returns_no_cluster_column(con):
-    # The derived cluster column is gone: partition alone identifies the
-    # machine group now, and the single-letter cluster was the confusing part.
-    df = db.get_filtered_rows(("multinode",), ("OSU",), None, None)
-    assert len(df) == 1
-    assert df.iloc[0]["partition"] == "multinode"
-    assert "cluster" not in df.columns
-
-
-def test_get_filtered_rows_handles_multiple_partitions(con):
-    df = db.get_filtered_rows(("a100", "a40"), ("HPL",), None, None)
-    assert sorted(df["partition"]) == ["a100", "a40"]
-
-
-def test_get_filtered_rows_excludes_epoch_zero_when_only_date_to_set(con):
-    # Regression test: with no lower bound, epoch_timestamp=0 trivially satisfies
-    # `epoch_timestamp <= date_to`, so it must be excluded explicitly.
-    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), None, date(2025, 12, 31))
-    assert len(df) == 0
-
-
-def test_get_filtered_rows_excludes_epoch_zero_when_only_date_from_set(con):
-    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), date(2025, 1, 1), None)
-    assert len(df) == 0
-
-
-def test_get_filtered_rows_includes_real_row_when_only_date_to_set(con):
-    # A legitimate (non-zero-timestamp) row must still be returned when only
-    # date_to is set and its timestamp falls before the bound.
-    df = db.get_filtered_rows(("a100",), ("HPL",), None, date(2025, 1, 2))
-    assert len(df) == 1
-    assert df.iloc[0]["epoch_timestamp"] == 1735689600
-
-
-def test_get_filtered_rows_includes_real_row_when_only_date_from_set(con):
-    # Same over-exclusion coverage as above but for a From-only filter -- a
-    # legitimate row at or after the From bound must still be returned.
-    df = db.get_filtered_rows(("a100",), ("HPL",), date(2025, 1, 1), None)
-    assert len(df) == 1
-    assert df.iloc[0]["epoch_timestamp"] == 1735689600
-
-
-def test_get_filtered_rows_includes_real_row_when_both_bounds_set(con):
-    # And again with both bounds set around the fixture's real timestamp.
-    df = db.get_filtered_rows(("a100",), ("HPL",), date(2025, 1, 1), date(2025, 1, 2))
-    assert len(df) == 1
-    assert df.iloc[0]["epoch_timestamp"] == 1735689600
-
-
-# --- Fix 3: date bounds are UTC, independent of host timezone ---
-
-
-def test_get_filtered_rows_date_bounds_are_exact_utc_epoch_seconds(con):
+def test_date_bounds_are_exact_utc_epoch_seconds(con):
     """Pins the exact epoch bounds built for a known date, so this can't
     silently drift if someone reintroduces a naive (host-local) conversion.
 
     2026-01-01 00:00:00 UTC == 1767225600; 2026-01-01 23:59:59.999999 UTC
-    truncates (via int()) to 1767311999. These are computed independently
-    of datetime.combine here (hardcoded) precisely so a bug in the
-    production conversion can't cancel out against an identical bug in the
-    test's own computation.
+    truncates (via int()) to 1767311999. These are hardcoded independently of
+    datetime.combine precisely so a bug in the production conversion can't
+    cancel out against an identical bug in the test's own computation.
     """
     expected_from = 1767225600
     expected_to = 1767311999
@@ -210,26 +268,26 @@ def test_get_filtered_rows_date_bounds_are_exact_utc_epoch_seconds(con):
     try:
         con2.execute("""
             INSERT INTO results VALUES
-            ('a100', 'a0999', 'HPL', ?, 1.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
-            ('a100', 'a0999', 'HPL', ?, 2.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
-            ('a100', 'a0999', 'HPL', ?, 3.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
-            ('a100', 'a0999', 'HPL', ?, 4.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL)
+            ('a100', 'a0999', 'HPL', '', ?, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
+            ('a100', 'a0999', 'HPL', '', ?, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
+            ('a100', 'a0999', 'HPL', '', ?, 1.0, 3.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
+            ('a100', 'a0999', 'HPL', '', ?, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL)
         """, [expected_from - 1, expected_from, expected_to, expected_to + 1])
     finally:
         con2.close()
     st.cache_data.clear()
 
-    df = db.get_filtered_rows(("a100",), ("HPL",), date(2026, 1, 1), date(2026, 1, 1))
+    df = db.get_rows("no_cap", ("a100",), ("HPL",),
+                     date_from=date(2026, 1, 1), date_to=date(2026, 1, 1))
     assert sorted(df["benchmark_score"]) == [2.0, 3.0]
 
 
 @pytest.mark.parametrize("tz_name", ["UTC", "Europe/Berlin", "America/New_York"])
-def test_get_filtered_rows_date_bounds_stable_across_host_timezones(con, monkeypatch, tz_name):
+def test_date_bounds_stable_across_host_timezones(con, monkeypatch, tz_name):
     """Same query, same fixture, different TZ env vars -- must return the same
-    row every time. This is the strongest form of the regression test: it
-    proves the result doesn't depend on the host's local timezone at all,
-    rather than just checking behavior under whatever TZ this test happens
-    to run in.
+    rows every time. This proves the result doesn't depend on the host's local
+    timezone at all, rather than just checking behaviour under whatever TZ this
+    test happens to run in.
     """
     import time as time_module
 
@@ -237,13 +295,13 @@ def test_get_filtered_rows_date_bounds_stable_across_host_timezones(con, monkeyp
     time_module.tzset()
     try:
         st.cache_data.clear()
-        df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), date(2025, 1, 1), None)
-        assert len(df) == 0  # only the epoch_timestamp=1735689600 row is capped/excluded here
+        df = db.get_rows("no_cap", ("a100",), ("HPL",),
+                         date_from=date(2025, 1, 1), date_to=date(2025, 1, 2))
+        assert list(df["epoch_timestamp"]) == [1735689600]
 
         st.cache_data.clear()
-        df2 = db.get_filtered_rows(
-            ("h100",), ("GPU_STREAM",), date(2025, 12, 25), date(2025, 12, 31)
-        )
+        df2 = db.get_rows("no_cap", ("h100",), ("GPU_STREAM",),
+                          date_from=date(2025, 1, 1))
         assert len(df2) == 0
     finally:
         monkeypatch.delenv("TZ", raising=False)
@@ -262,71 +320,128 @@ def test_utc_date_conversion_matches_hand_computed_bounds():
     assert hi == 1758931199
 
 
-# --- Fix 1: concurrency regression test ---
+# --- cascading option lookups ---
 
 
-def test_get_filtered_rows_concurrent_calls_all_return_correct_data(con):
-    """Regression test for the shared-singleton-connection bug (Fix 1).
-
-    Before the fix, db.py cached a single duckdb.DuckDBPyConnection via
-    st.cache_resource and every query ran `_con.execute(...).fetchdf()`
-    against that one shared connection object from whatever thread happened
-    to be running. DuckDBPyConnection.execute()/fetchdf() is not safe for
-    concurrent use from multiple threads against one connection: interleaved
-    calls corrupt each other's in-flight result, and fetchdf() can return
-    None instead of a DataFrame for the "loser" thread of a race -- which
-    st.cache_data then caches under that thread's own (otherwise correct)
-    argument tuple for the full TTL, so *every* later call with those exact
-    filters gets the bad None back until the cache entry expires.
-
-    After the fix, each call opens and closes its own connection (see
-    get_filtered_rows's `with duckdb.connect(...)` block), so there is no
-    shared connection object for concurrent threads to race on.
-
-    This test would have been flaky-to-reliably-failing against the old
-    design (each thread sharing one `_con.execute()` call under real
-    concurrency): with enough concurrent threads hammering one shared
-    DuckDBPyConnection, some fraction of calls return None from fetchdf()
-    (independently measured: 38/360) or raise from a corrupted internal
-    result state. Against the fix, every call must return a real,
-    correctly-filtered, non-None DataFrame.
-    """
-    # Distinct combinations so st.cache_data can't just serve one shared
-    # cache hit for every thread -- the query body actually has to run
-    # concurrently for each of these.
-    combos = [
-        (("a100",), ("HPL",), None, None, 1),
-        (("a40",), ("HPL",), None, None, 1),
-        (("h100",), ("GPU_STREAM",), None, None, 1),
-        (("multinode",), ("OSU",), None, None, 1),
-        (("a100", "a40"), ("HPL",), None, None, 2),
-        (("h100",), ("GPU_STREAM",), date(2025, 1, 1), None, 0),
+def test_get_partitions_lists_only_uncapped_partitions(con):
+    assert db.get_partitions("no_cap") == [
+        "a100", "a40", "cpu", "h100", "multinode"
     ]
-    # Run each combo several times concurrently (many threads, few distinct
-    # cache keys) so contention on a shared connection -- were one still in
-    # play -- would show up as corrupted/None results for some callers.
+
+
+def test_get_partitions_excludes_an_entirely_capped_partition(con):
+    """'preempt' has only capped rows in the fixture, so it must not appear as
+    an option on any page that reads the uncapped slice."""
+    assert "preempt" not in db.get_partitions("no_cap")
+    assert "preempt" in db.get_partitions("capped")
+
+
+def test_get_benchmarks_lists_only_uncapped_benchmarks(con):
+    assert db.get_benchmarks("no_cap") == [
+        "GPU_STREAM", "HPL", "OSU", "STREAM"
+    ]
+
+
+def test_get_benchmarks_excludes_an_entirely_capped_benchmark(con):
+    assert "GPU_DGEMM" not in db.get_benchmarks("no_cap")
+
+
+def test_get_benchmarks_cascades_from_the_partitions(con):
+    # 'cpu' only ran STREAM, so offering it anything else would produce a
+    # "No data for this selection." dead end.
+    assert db.get_benchmarks("no_cap", ("cpu",)) == ["STREAM"]
+
+
+def test_get_nodes_cascades_from_partitions_and_benchmarks(con):
+    assert db.get_nodes("no_cap", ("h100",), ("GPU_STREAM",)) == ["h22-04"]
+    assert db.get_nodes("capped", ("h100",), ("GPU_STREAM",)) == ["h22-05"]
+
+
+def test_get_nodes_returns_osu_pairs_verbatim(con):
+    # An OSU run is between two nodes and node_name holds both, comma
+    # separated. The pair is the unit of selection; it is not split here.
+    assert db.get_nodes("no_cap", ("multinode",), ("OSU",)) == ["f0122,f0123"]
+
+
+def test_get_power_caps_lists_the_caps_actually_present(con):
+    assert db.get_power_caps("capped", ("h100",)) == [300, 600]
+    assert db.get_power_caps("capped", ("h100",), ("GPU_STREAM",)) == [600]
+
+
+def test_get_power_caps_skips_nulls(con):
+    # In no_cap mode the column is NULL or 0; a None in an option list would
+    # render as an empty choice.
+    assert None not in db.get_power_caps("no_cap")
+
+
+def test_get_gpu_ids_lists_the_gpus_that_reported(con):
+    assert db.get_gpu_ids("capped", ("h100",), ("GPU_STREAM",)) == [
+        "GPU0", "GPU1"
+    ]
+
+
+def test_get_gpu_ids_is_empty_for_a_cpu_benchmark(con):
+    # CPU benchmarks store an empty string, not NULL. An empty result is what
+    # tells the Node page there is nothing to collapse a median across.
+    assert db.get_gpu_ids("no_cap", ("cpu",), ("STREAM",)) == []
+
+
+# --- concurrency ---
+
+
+def test_concurrent_calls_all_return_correct_data(con):
+    """Regression test for the shared-singleton-connection bug.
+
+    db.py once cached a single duckdb.DuckDBPyConnection via st.cache_resource
+    and every query ran against that one shared object from whatever thread
+    happened to be running. DuckDBPyConnection.execute()/fetchdf() is not safe
+    for concurrent use from multiple threads against one connection:
+    interleaved calls corrupt each other's in-flight result, and fetchdf() can
+    return None instead of a DataFrame for the "loser" thread of a race --
+    which st.cache_data then caches under that thread's own (otherwise
+    correct) argument tuple for the full TTL.
+
+    Each call now opens and closes its own connection, so there is no shared
+    connection object for concurrent threads to race on.
+    """
+    # Distinct combinations so st.cache_data can't serve one shared cache hit
+    # for every thread -- the query body actually has to run concurrently.
+    combos = [
+        ("no_cap", ("a100",), ("HPL",), None, 1),
+        ("no_cap", ("a40",), ("HPL",), None, 1),
+        ("no_cap", ("h100",), ("GPU_STREAM",), None, 1),
+        ("no_cap", ("multinode",), ("OSU",), None, 1),
+        ("no_cap", ("a100", "a40"), ("HPL",), None, 2),
+        ("capped", ("h100",), ("GPU_STREAM",), None, 2),
+        ("no_cap", ("h100",), ("GPU_STREAM",), date(2025, 1, 1), 0),
+    ]
     calls = combos * 15
 
     results = [None] * len(calls)
     errors = [None] * len(calls)
 
     def worker(i, args):
-        partitions, benchmarks, date_from, date_to, _expected = args
+        cap_mode, partitions, benchmarks, date_from, _expected = args
         try:
-            results[i] = db.get_filtered_rows(partitions, benchmarks, date_from, date_to)
-        except Exception as e:  # noqa: BLE001 - capture anything for the assertion below
+            results[i] = db.get_rows(
+                cap_mode, partitions, benchmarks, date_from=date_from
+            )
+        except Exception as e:  # noqa: BLE001 - capture anything for the assertion
             errors[i] = e
 
     threads = [
-        threading.Thread(target=worker, args=(i, args)) for i, args in enumerate(calls)
+        threading.Thread(target=worker, args=(i, args))
+        for i, args in enumerate(calls)
     ]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
 
-    assert errors == [None] * len(calls), f"concurrent calls raised: {[e for e in errors if e]}"
+    assert errors == [None] * len(calls), \
+        f"concurrent calls raised: {[e for e in errors if e]}"
     for i, (df, args) in enumerate(zip(results, calls)):
         expected_len = args[-1]
         assert df is not None, f"call {i} returned None instead of a DataFrame"
-        assert len(df) == expected_len, f"call {i} expected {expected_len} rows, got {len(df)}"
+        assert len(df) == expected_len, \
+            f"call {i} expected {expected_len} rows, got {len(df)}"

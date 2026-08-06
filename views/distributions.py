@@ -26,7 +26,10 @@ else:
         st.warning("From date must be on or before To date.")
     else:
         try:
-            df = db.get_filtered_rows(partitions, benchmarks, date_from, date_to)
+            df = db.get_rows(
+                "no_cap", partitions, benchmarks,
+                date_from=date_from, date_to=date_to,
+            )
         except duckdb.Error:
             logging.exception("Failed to read results.db")
             st.error("Couldn't read results.db, retry in a moment.")
