@@ -53,10 +53,15 @@ def test_filters_selected_shows_row_count_and_five_charts():
 
 def test_zero_row_selection_shows_no_data_message():
     at = _run_app()
-    at.multiselect(key="filter_partitions").select("a100")
+    # Cascading benchmark options mean an offered partition+benchmark pair
+    # always has rows, so we reach zero-row state through an empty date window.
+    _select_filters(at)  # defaults: a100/HPL (valid pair)
+
+    # Set date range that predates the dataset entirely.
+    # Use 2020 (earliest date Streamlit's date_input accepts) instead of 2000.
+    at.date_input(key="filter_date_from").set_value(datetime.date(2020, 1, 1))
     at.run(timeout=30)
-    # a100 never runs GPU_SGEMM (that's an a40-only benchmark) -> zero rows.
-    at.multiselect(key="filter_benchmarks").select("GPU_SGEMM")
+    at.date_input(key="filter_date_to").set_value(datetime.date(2020, 12, 31))
     at.run(timeout=30)
 
     assert not at.exception
