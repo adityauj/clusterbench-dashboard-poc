@@ -14,6 +14,8 @@ import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
+import db
+
 
 @pytest.fixture(autouse=True)
 def _clear_caches():
@@ -146,18 +148,42 @@ def test_five_charts_still_render_when_groups_overlay():
 
 
 def test_benchmark_options_cascade_from_the_chosen_partition():
-    """Most (partition, benchmark) combinations do not exist, so an
-    uncascaded list offers dead ends. Asserted relationally, not against a
-    literal list of benchmark names: which pairs exist changes as the cluster
-    is re-benchmarked.
+    """Most (partition, benchmark) combinations do not exist, so an uncascaded
+    list offers dead ends.
+
+    The partition is chosen from the database, and chosen specifically as one
+    whose benchmark list is shorter than the full list -- otherwise the
+    assertion could not tell cascading from no cascading at all. A non-strict
+    subset assertion is vacuous here: if the partition were ignored entirely,
+    the narrowed list would equal the full list and still be a subset of it.
+    Nothing is asserted against a literal benchmark name, because which
+    benchmarks exist changes as the cluster is re-benchmarked.
     """
+    all_benchmarks = db.get_benchmarks("no_cap")
+    partition = next(
+        (
+            p
+            for p in db.get_partitions("no_cap")
+            if len(db.get_benchmarks("no_cap", (p,))) < len(all_benchmarks)
+        ),
+        None,
+    )
+    if partition is None:
+        pytest.skip(
+            "every partition runs every benchmark, so cascading is unobservable"
+        )
+
     at = _run_app()
     everything = at.multiselect(key="filter_benchmarks").options
 
-    at.multiselect(key="filter_partitions").select("a100")
+    at.multiselect(key="filter_partitions").select(partition)
     at.run(timeout=30)
-    narrowed = at.multiselect(key="filter_benchmarks").options
 
     assert not at.exception
+    # .select() on an option that is not in the list is a silent no-op in
+    # AppTest, so pin that the selection actually landed before reading
+    # anything that depends on it.
+    assert at.multiselect(key="filter_partitions").value == [partition]
+    narrowed = at.multiselect(key="filter_benchmarks").options
     assert narrowed
-    assert set(narrowed) <= set(everything)
+    assert set(narrowed) < set(everything)
