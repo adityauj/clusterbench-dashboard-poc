@@ -53,16 +53,22 @@ def test_filters_selected_shows_row_count_and_five_charts():
 
 def test_zero_row_selection_shows_no_data_message():
     at = _run_app()
-    # Cascading benchmark options mean an offered partition+benchmark pair
-    # always has rows, so we reach zero-row state through an empty date window.
-    _select_filters(at)  # defaults: a100/HPL (valid pair)
-
-    # Set date range that predates the dataset entirely.
-    # Use 2020 (earliest date Streamlit's date_input accepts) instead of 2000.
+    _select_filters(at)
+    # Cascading means an offered partition+benchmark pair always has rows, so
+    # picking a benchmark the partition never ran is no longer possible. A date
+    # window predating the dataset is the remaining route to zero rows, and it
+    # stays empty as the database grows forward.
     at.date_input(key="filter_date_from").set_value(datetime.date(2020, 1, 1))
     at.run(timeout=30)
     at.date_input(key="filter_date_to").set_value(datetime.date(2020, 12, 31))
     at.run(timeout=30)
+
+    # st.date_input has no min_value here, so Streamlit's floor is today minus
+    # ten years and it slides forward. A date below it is coerced to None with
+    # no exception, which would leave this test asserting the right message for
+    # the wrong reason. Pin the bounds so that day fails loudly instead.
+    assert at.date_input(key="filter_date_from").value == datetime.date(2020, 1, 1)
+    assert at.date_input(key="filter_date_to").value == datetime.date(2020, 12, 31)
 
     assert not at.exception
     assert [i.value for i in at.info] == ["No data for this selection."]

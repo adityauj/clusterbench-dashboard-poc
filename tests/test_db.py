@@ -25,7 +25,10 @@ FIXTURE_ROWS_SQL = """
     ('h100', 'h22-06', 'GPU_DGEMM', 'GPU0', 1735689600, 4000.0, 500.0, 1400.0, 450.0, 0.0, 65.0, 0, 300),
     -- A partition that only ever appears capped: it must never reach a
     -- no_cap option list.
-    ('preempt', 'p001', 'GPU_DGEMM', 'GPU0', 1735689600, 4000.0, 300.0, 1300.0, 400.0, 0.0, 64.0, 0, 700)
+    ('preempt', 'p001', 'GPU_DGEMM', 'GPU0', 1735689600, 4000.0, 300.0, 1300.0, 400.0, 0.0, 64.0, 0, 700),
+    -- Capped on the CPU but not the GPU. The only row where the two cap
+    -- columns disagree, so it is what pins the cpu_power_cap half of NO_CAP.
+    ('spr1tb', 's001', 'STREAM', '', 1735689600, 4000.0, 700.0, 2200.0, 320.0, 60.0, 62.0, 200, 0)
 """
 
 
@@ -115,6 +118,24 @@ def test_capped_selects_only_rows_with_a_positive_gpu_cap(con):
     df = db.get_rows("capped", ("h100",), ("GPU_STREAM",))
     assert len(df) == 2
     assert set(df["gpu_power_cap"]) == {600}
+
+
+def test_a_cpu_only_cap_lands_in_the_capped_slice_and_not_the_uncapped_one(con):
+    """The two modes must partition the table: every row belongs to exactly one.
+
+    This is also the only fixture row where the cap columns disagree, so it is
+    what pins the cpu_power_cap half of NO_CAP -- without it, NO_CAP could be
+    rewritten to read gpu_power_cap alone and every other test would still pass.
+    """
+    assert "spr1tb" not in db.get_partitions("no_cap")
+    assert "spr1tb" in db.get_partitions("capped")
+
+    assert len(db.get_rows("no_cap", ("spr1tb",), ("STREAM",))) == 0
+
+    capped = db.get_rows("capped", ("spr1tb",), ("STREAM",))
+    assert len(capped) == 1
+    assert capped.iloc[0]["cpu_power_cap"] == 200
+    assert capped.iloc[0]["gpu_power_cap"] == 0
 
 
 def test_unknown_cap_mode_is_rejected(con):

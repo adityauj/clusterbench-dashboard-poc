@@ -17,9 +17,13 @@ NO_CAP = (
     "OR (cpu_power_cap = 0 AND gpu_power_cap = 0))"
 )
 
-# The Powercap page's slice. cpu_power_cap is only ever NULL or 0, so
-# gpu_power_cap is the only cap that ever varies.
-CAPPED = "gpu_power_cap > 0"
+# Every row where a cap was actually applied, on either column. Written as a
+# disjunction over both columns rather than over gpu_power_cap alone so that
+# the two modes partition the table exactly. A row capped on the CPU but not
+# the GPU has never appeared in the data -- but a predicate that leans on that
+# would make such a row invisible on every page if one ever did, which is the
+# failure mode the "read it, don't assume it" rule exists to prevent.
+CAPPED = "(cpu_power_cap > 0 OR gpu_power_cap > 0)"
 
 CAP_PREDICATES = {"no_cap": NO_CAP, "capped": CAPPED}
 
@@ -89,10 +93,11 @@ def get_rows(cap_mode, partitions, benchmarks, nodes=None, power_caps=None,
     Powercap page groups by gpu_power_cap and the others use them for nothing,
     which costs one integer per row and saves a second query shape.
     """
+    cap_predicate = _cap_predicate(cap_mode)
     if not partitions or not benchmarks:
         raise ValueError("partitions and benchmarks must each be non-empty")
 
-    where = [_cap_predicate(cap_mode)]
+    where = [cap_predicate]
     params = []
     _in_clause("partition", partitions, where, params)
     _in_clause("benchmark_name", benchmarks, where, params)
