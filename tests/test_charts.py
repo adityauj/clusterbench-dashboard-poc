@@ -128,3 +128,149 @@ def test_build_distribution_titles_and_labels_the_axes():
 def test_build_distribution_hides_the_legend_for_a_single_distribution():
     fig = charts.build_distribution(_dist_df(SAMPLE), "temperature_c", "Temperature")
     assert fig.layout.showlegend is False
+
+
+def _grouped_df(pairs):
+    """pairs: list of (group_name, value)."""
+    return pd.DataFrame(
+        {"group": [p[0] for p in pairs], "temperature_c": [p[1] for p in pairs]}
+    )
+
+
+TWO_GROUPS = (
+    [("a100 · HPL", v) for v in [10.0, 20.0, 20.0, 30.0]]
+    + [("a40 · HPL", v) for v in [40.0, 50.0, 50.0, 60.0]]
+)
+
+
+def test_build_distribution_overlays_one_trace_per_group():
+    fig = charts.build_distribution(
+        _grouped_df(TWO_GROUPS), "temperature_c", "Temperature", group_column="group"
+    )
+
+    assert len(fig.data) == 2
+    assert [t.name for t in fig.data] == ["a100 · HPL", "a40 · HPL"]
+    assert fig.layout.barmode == "overlay"
+    for trace in fig.data:
+        assert trace.opacity is not None and trace.opacity < 1.0
+
+
+def test_build_distribution_groups_share_bin_edges():
+    """Without shared edges the overlaid bars differ in width and offset per
+    group, which defeats the point of overlaying them."""
+    fig = charts.build_distribution(
+        _grouped_df(TWO_GROUPS), "temperature_c", "Temperature", group_column="group"
+    )
+
+    first, second = fig.data
+    assert list(first.x) == list(second.x)
+    assert list(first.width) == list(second.width)
+
+
+def test_build_distribution_group_colours_come_from_viridis():
+    fig = charts.build_distribution(
+        _grouped_df(TWO_GROUPS), "temperature_c", "Temperature", group_column="group"
+    )
+
+    # Two groups sample the ends of the scale: dark purple and bright yellow.
+    assert fig.data[0].marker.color == "rgb(68, 1, 84)"
+    assert fig.data[1].marker.color == "rgb(253, 231, 37)"
+
+
+def test_build_distribution_draws_one_median_line_per_group():
+    fig = charts.build_distribution(
+        _grouped_df(TWO_GROUPS), "temperature_c", "Temperature", group_column="group"
+    )
+
+    assert len(fig.layout.shapes) == 2
+    assert [s.x0 for s in fig.layout.shapes] == [20.0, 50.0]
+    for shape in fig.layout.shapes:
+        assert shape.line.dash == "dash"
+    # Each line takes its group's colour so the legend identifies it.
+    assert [s.line.color for s in fig.layout.shapes] == [
+        "rgb(68, 1, 84)", "rgb(253, 231, 37)"
+    ]
+
+
+def test_build_distribution_lists_per_group_stats_in_one_block():
+    fig = charts.build_distribution(
+        _grouped_df(TWO_GROUPS), "temperature_c", "Temperature", group_column="group"
+    )
+
+    badges = [a for a in fig.layout.annotations if a.xref == "paper"]
+    assert len(badges) == 1
+    # Group medians are 20 (dev 10 -> 50%) and 50 (dev 10 -> 20%).
+    assert badges[0].text == (
+        "a100 · HPL   med 20.0   ±50.0%<br>a40 · HPL   med 50.0   ±20.0%"
+    )
+
+
+def test_build_distribution_does_not_label_medians_on_the_lines_when_grouped():
+    """Per-group labels collide once the distributions overlap, so the block is
+    the only place group medians are written."""
+    fig = charts.build_distribution(
+        _grouped_df(TWO_GROUPS), "temperature_c", "Temperature", group_column="group"
+    )
+
+    assert [a.text for a in fig.layout.annotations if a.xref != "paper"] == []
+
+
+def test_build_distribution_shows_the_legend_when_grouped():
+    fig = charts.build_distribution(
+        _grouped_df(TWO_GROUPS), "temperature_c", "Temperature", group_column="group"
+    )
+    assert fig.layout.showlegend is True
+
+
+def test_build_distribution_reports_na_per_group_for_all_zero_groups():
+    pairs = (
+        [("a100 · HPL", v) for v in [10.0, 20.0, 30.0]]
+        + [("a40 · HPL", 0.0), ("a40 · HPL", 0.0)]
+    )
+    fig = charts.build_distribution(
+        _grouped_df(pairs), "temperature_c", "Temperature", group_column="group"
+    )
+
+    # Only the group with a median gets a line.
+    assert len(fig.layout.shapes) == 1
+    badges = [a for a in fig.layout.annotations if a.xref == "paper"]
+    assert badges[0].text == "a100 · HPL   med 20.0   ±50.0%<br>a40 · HPL   N/A"
+
+
+def test_build_distribution_keeps_the_density_path_for_one_group():
+    """A group column with a single distinct value is not an overlay: it is one
+    distribution, so it keeps the per-bar density colouring."""
+    pairs = [("a100 · HPL", v) for v in [0.0, 0.0, 10.0, 20.0, 20.0, 20.0, 30.0]]
+    fig = charts.build_distribution(
+        _grouped_df(pairs), "temperature_c", "Temperature", group_column="group"
+    )
+
+    assert len(fig.data) == 1
+    assert fig.data[0].marker.colorscale[0][1] == "#440154"
+    assert list(fig.data[0].marker.color) == list(fig.data[0].y)
+    assert fig.layout.showlegend is False
+
+
+def test_build_distribution_omits_the_stats_block_past_six_groups():
+    """Seven or more annotation lines overflow the plot area, so the block is
+    dropped -- the lines stay, and the page-level caption tells the reader to
+    narrow the filters."""
+    pairs = [(f"p{i} · HPL", float(10 * (i + 1))) for i in range(7)]
+    fig = charts.build_distribution(
+        _grouped_df(pairs), "temperature_c", "Temperature", group_column="group"
+    )
+
+    assert len(fig.data) == 7
+    assert len(fig.layout.shapes) == 7
+    assert [a for a in fig.layout.annotations if a.xref == "paper"] == []
+
+
+def test_build_distribution_keeps_the_stats_block_at_exactly_six_groups():
+    pairs = [(f"p{i} · HPL", float(10 * (i + 1))) for i in range(6)]
+    fig = charts.build_distribution(
+        _grouped_df(pairs), "temperature_c", "Temperature", group_column="group"
+    )
+
+    badges = [a for a in fig.layout.annotations if a.xref == "paper"]
+    assert len(badges) == 1
+    assert badges[0].text.count("<br>") == 5
