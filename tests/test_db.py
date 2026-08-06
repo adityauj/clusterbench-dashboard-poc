@@ -22,7 +22,7 @@ def _write_fixture_db(path):
     """Creates a fixture DuckDB *file* (not :memory:) with the 6 standard rows.
 
     A file is required (not an in-memory connection passed by argument)
-    because get_cluster_partition_map/get_all_benchmarks/get_filtered_rows no
+    because get_all_partitions/get_all_benchmarks/get_filtered_rows no
     longer take a connection parameter -- each opens its own short-lived
     connection from db.RESULTS_DB_PATH (see Fix 1). Tests point that path at
     this file instead.
@@ -44,10 +44,10 @@ def _write_fixture_db(path):
 
 @pytest.fixture(autouse=True)
 def _clear_caches():
-    # get_filtered_rows/get_cluster_partition_map/get_all_benchmarks are
+    # get_filtered_rows/get_all_partitions/get_all_benchmarks are
     # cached by st.cache_data, keyed only on their (now connection-free)
     # arguments. Without clearing between tests, two tests calling the same
-    # function with the same arguments (e.g. the same clusters/partitions/
+    # function with the same arguments (e.g. the same partitions/
     # benchmarks tuple) would silently share a cache entry even though each
     # test points db.RESULTS_DB_PATH at a different fixture database.
     st.cache_data.clear()
@@ -76,13 +76,18 @@ def con(tmp_path, monkeypatch):
     return path
 
 
-def test_get_cluster_partition_map(con):
-    result = db.get_cluster_partition_map()
-    assert result == {
-        "a": ["a100", "a40"],
-        "f": ["multinode"],
-        "h": ["h100"],
-    }
+def test_get_all_partitions(con):
+    # Baseline rows only: the a100/a40 HPL rows, the uncapped h100 GPU_STREAM
+    # row, and the multinode OSU row. Sorted, flat, no cluster grouping.
+    result = db.get_all_partitions()
+    assert result == ["a100", "a40", "h100", "multinode"]
+
+
+def test_get_all_partitions_excludes_entirely_power_capped_partition(con):
+    """The 'cpu' partition's only fixture row is power-capped (cpu_power_cap=0),
+    so the baseline filter must keep it out of the options list entirely."""
+    result = db.get_all_partitions()
+    assert "cpu" not in result
 
 
 def test_get_all_benchmarks(con):
@@ -90,17 +95,6 @@ def test_get_all_benchmarks(con):
     # but GPU_STREAM still appears because one other GPU_STREAM row is uncapped.
     result = db.get_all_benchmarks()
     assert result == ["GPU_STREAM", "HPL", "OSU"]
-
-
-def test_get_cluster_partition_map_excludes_entirely_power_capped_partition(con):
-    """Verify partition with only power-capped rows is excluded by cpu_power_cap filter."""
-    result = db.get_cluster_partition_map()
-    # The 'cpu' partition's only row is fully power-capped (cpu_power_cap=0) and
-    # lives under node_name 'h9999', i.e. cluster 'h' - the same cluster as the
-    # 'h100' partition. So the meaningful check is that 'cpu' is absent from the
-    # partitions listed under cluster 'h', not that 'cpu' is absent from the
-    # top-level (cluster) keys.
-    assert "cpu" not in result.get("h", [])
 
 
 def test_get_all_benchmarks_excludes_entirely_power_capped_benchmark(con):
@@ -125,60 +119,58 @@ def test_is_valid_date_range_accepts_equal_bounds():
 
 def test_get_filtered_rows_requires_non_empty_selection(con):
     with pytest.raises(ValueError):
-        db.get_filtered_rows((), ("a100",), ("HPL",), None, None)
+        db.get_filtered_rows((), ("HPL",), None, None)
 
 
 def test_get_filtered_rows_excludes_power_capped_rows(con):
-    df = db.get_filtered_rows(("h",), ("h100",), ("GPU_STREAM",), None, None)
+    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), None, None)
     # 2 h100/GPU_STREAM rows exist; the one with gpu_power_cap=600 must be excluded.
     assert len(df) == 1
     assert df.iloc[0]["benchmark_score"] == 200.0
 
 
 def test_get_filtered_rows_includes_epoch_zero_when_no_date_filter(con):
-    df = db.get_filtered_rows(("h",), ("h100",), ("GPU_STREAM",), None, None)
+    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), None, None)
     assert list(df["epoch_timestamp"]) == [0]
 
 
 def test_get_filtered_rows_excludes_epoch_zero_when_date_filter_set(con):
     df = db.get_filtered_rows(
-        ("h",), ("h100",), ("GPU_STREAM",), date(2025, 1, 1), date(2025, 12, 31)
+        ("h100",), ("GPU_STREAM",), date(2025, 1, 1), date(2025, 12, 31)
     )
     assert len(df) == 0
 
 
-def test_get_filtered_rows_keeps_multinode_row_under_its_cluster(con):
-    df = db.get_filtered_rows(("f",), ("multinode",), ("OSU",), None, None)
+def test_get_filtered_rows_returns_no_cluster_column(con):
+    # The derived cluster column is gone: partition alone identifies the
+    # machine group now, and the single-letter cluster was the confusing part.
+    df = db.get_filtered_rows(("multinode",), ("OSU",), None, None)
     assert len(df) == 1
-    assert df.iloc[0]["cluster"] == "f"
     assert df.iloc[0]["partition"] == "multinode"
+    assert "cluster" not in df.columns
 
 
 def test_get_filtered_rows_handles_multiple_partitions(con):
-    df = db.get_filtered_rows(("a",), ("a100", "a40"), ("HPL",), None, None)
+    df = db.get_filtered_rows(("a100", "a40"), ("HPL",), None, None)
     assert sorted(df["partition"]) == ["a100", "a40"]
 
 
 def test_get_filtered_rows_excludes_epoch_zero_when_only_date_to_set(con):
     # Regression test: with no lower bound, epoch_timestamp=0 trivially satisfies
     # `epoch_timestamp <= date_to`, so it must be excluded explicitly.
-    df = db.get_filtered_rows(
-        ("h",), ("h100",), ("GPU_STREAM",), None, date(2025, 12, 31)
-    )
+    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), None, date(2025, 12, 31))
     assert len(df) == 0
 
 
 def test_get_filtered_rows_excludes_epoch_zero_when_only_date_from_set(con):
-    df = db.get_filtered_rows(
-        ("h",), ("h100",), ("GPU_STREAM",), date(2025, 1, 1), None
-    )
+    df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), date(2025, 1, 1), None)
     assert len(df) == 0
 
 
 def test_get_filtered_rows_includes_real_row_when_only_date_to_set(con):
     # A legitimate (non-zero-timestamp) row must still be returned when only
     # date_to is set and its timestamp falls before the bound.
-    df = db.get_filtered_rows(("a",), ("a100",), ("HPL",), None, date(2025, 1, 2))
+    df = db.get_filtered_rows(("a100",), ("HPL",), None, date(2025, 1, 2))
     assert len(df) == 1
     assert df.iloc[0]["epoch_timestamp"] == 1735689600
 
@@ -186,16 +178,14 @@ def test_get_filtered_rows_includes_real_row_when_only_date_to_set(con):
 def test_get_filtered_rows_includes_real_row_when_only_date_from_set(con):
     # Same over-exclusion coverage as above but for a From-only filter -- a
     # legitimate row at or after the From bound must still be returned.
-    df = db.get_filtered_rows(("a",), ("a100",), ("HPL",), date(2025, 1, 1), None)
+    df = db.get_filtered_rows(("a100",), ("HPL",), date(2025, 1, 1), None)
     assert len(df) == 1
     assert df.iloc[0]["epoch_timestamp"] == 1735689600
 
 
 def test_get_filtered_rows_includes_real_row_when_both_bounds_set(con):
     # And again with both bounds set around the fixture's real timestamp.
-    df = db.get_filtered_rows(
-        ("a",), ("a100",), ("HPL",), date(2025, 1, 1), date(2025, 1, 2)
-    )
+    df = db.get_filtered_rows(("a100",), ("HPL",), date(2025, 1, 1), date(2025, 1, 2))
     assert len(df) == 1
     assert df.iloc[0]["epoch_timestamp"] == 1735689600
 
@@ -229,9 +219,7 @@ def test_get_filtered_rows_date_bounds_are_exact_utc_epoch_seconds(con):
         con2.close()
     st.cache_data.clear()
 
-    df = db.get_filtered_rows(
-        ("a",), ("a100",), ("HPL",), date(2026, 1, 1), date(2026, 1, 1)
-    )
+    df = db.get_filtered_rows(("a100",), ("HPL",), date(2026, 1, 1), date(2026, 1, 1))
     assert sorted(df["benchmark_score"]) == [2.0, 3.0]
 
 
@@ -249,12 +237,12 @@ def test_get_filtered_rows_date_bounds_stable_across_host_timezones(con, monkeyp
     time_module.tzset()
     try:
         st.cache_data.clear()
-        df = db.get_filtered_rows(("h",), ("h100",), ("GPU_STREAM",), date(2025, 1, 1), None)
+        df = db.get_filtered_rows(("h100",), ("GPU_STREAM",), date(2025, 1, 1), None)
         assert len(df) == 0  # only the epoch_timestamp=1735689600 row is capped/excluded here
 
         st.cache_data.clear()
         df2 = db.get_filtered_rows(
-            ("h",), ("h100",), ("GPU_STREAM",), date(2025, 12, 25), date(2025, 12, 31)
+            ("h100",), ("GPU_STREAM",), date(2025, 12, 25), date(2025, 12, 31)
         )
         assert len(df2) == 0
     finally:
@@ -307,12 +295,12 @@ def test_get_filtered_rows_concurrent_calls_all_return_correct_data(con):
     # cache hit for every thread -- the query body actually has to run
     # concurrently for each of these.
     combos = [
-        (("a",), ("a100",), ("HPL",), None, None, 1),
-        (("a",), ("a40",), ("HPL",), None, None, 1),
-        (("h",), ("h100",), ("GPU_STREAM",), None, None, 1),
-        (("f",), ("multinode",), ("OSU",), None, None, 1),
-        (("a",), ("a100", "a40"), ("HPL",), None, None, 2),
-        (("h",), ("h100",), ("GPU_STREAM",), date(2025, 1, 1), None, 0),
+        (("a100",), ("HPL",), None, None, 1),
+        (("a40",), ("HPL",), None, None, 1),
+        (("h100",), ("GPU_STREAM",), None, None, 1),
+        (("multinode",), ("OSU",), None, None, 1),
+        (("a100", "a40"), ("HPL",), None, None, 2),
+        (("h100",), ("GPU_STREAM",), date(2025, 1, 1), None, 0),
     ]
     # Run each combo several times concurrently (many threads, few distinct
     # cache keys) so contention on a shared connection -- were one still in
@@ -323,9 +311,9 @@ def test_get_filtered_rows_concurrent_calls_all_return_correct_data(con):
     errors = [None] * len(calls)
 
     def worker(i, args):
-        clusters, partitions, benchmarks, date_from, date_to, _expected = args
+        partitions, benchmarks, date_from, date_to, _expected = args
         try:
-            results[i] = db.get_filtered_rows(clusters, partitions, benchmarks, date_from, date_to)
+            results[i] = db.get_filtered_rows(partitions, benchmarks, date_from, date_to)
         except Exception as e:  # noqa: BLE001 - capture anything for the assertion below
             errors[i] = e
 

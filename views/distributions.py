@@ -17,7 +17,6 @@ METRICS = [
 
 COLOR_OPTIONS = {
     "None": None,
-    "Cluster": "cluster",
     "Partition": "partition",
     "Benchmark": "benchmark_name",
 }
@@ -27,9 +26,9 @@ st.title("Distributions")
 filters.render()
 
 if not filters.is_ready():
-    st.info("Select Cluster, Partition, and Benchmark to see data.")
+    st.info("Select Partition and Benchmark to see data.")
 else:
-    clusters, partitions, benchmarks, date_from, date_to = filters.get_selection()
+    partitions, benchmarks, date_from, date_to = filters.get_selection()
 
     # Rendered as soon as filters are ready, regardless of date validity or
     # query outcome — a stable key keeps the choice in st.session_state so it
@@ -44,7 +43,7 @@ else:
         st.warning("From date must be on or before To date.")
     else:
         try:
-            df = db.get_filtered_rows(clusters, partitions, benchmarks, date_from, date_to)
+            df = db.get_filtered_rows(partitions, benchmarks, date_from, date_to)
         except duckdb.Error:
             logging.exception("Failed to read results.db")
             st.error("Couldn't read results.db, retry in a moment.")

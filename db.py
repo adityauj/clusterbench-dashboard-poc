@@ -5,20 +5,15 @@ import streamlit as st
 
 from config import RESULTS_DB_PATH
 
-CLUSTER_EXPR = "regexp_extract(node_name, '^[a-zA-Z]+')"
-
 
 @st.cache_data(ttl=300)
-def get_cluster_partition_map():
+def get_all_partitions():
     with duckdb.connect(RESULTS_DB_PATH, read_only=True) as con:
         rows = con.execute(
-            f"SELECT DISTINCT {CLUSTER_EXPR} AS cluster, partition "
-            "FROM results WHERE cpu_power_cap IS NULL ORDER BY 1, 2"
+            "SELECT DISTINCT partition FROM results "
+            "WHERE cpu_power_cap IS NULL ORDER BY 1"
         ).fetchall()
-    mapping = {}
-    for cluster, partition in rows:
-        mapping.setdefault(cluster, []).append(partition)
-    return mapping
+    return [r[0] for r in rows]
 
 
 @st.cache_data(ttl=300)
@@ -38,15 +33,12 @@ def is_valid_date_range(date_from, date_to):
 
 
 @st.cache_data(ttl=300)
-def get_filtered_rows(clusters, partitions, benchmarks, date_from, date_to):
-    if not clusters or not partitions or not benchmarks:
-        raise ValueError("clusters, partitions, and benchmarks must each be non-empty")
+def get_filtered_rows(partitions, benchmarks, date_from, date_to):
+    if not partitions or not benchmarks:
+        raise ValueError("partitions and benchmarks must each be non-empty")
 
     where = ["cpu_power_cap IS NULL"]
     params = []
-
-    where.append(f"({CLUSTER_EXPR}) IN ({','.join(['?'] * len(clusters))})")
-    params.extend(clusters)
 
     where.append(f"partition IN ({','.join(['?'] * len(partitions))})")
     params.extend(partitions)
@@ -72,7 +64,6 @@ def get_filtered_rows(clusters, partitions, benchmarks, date_from, date_to):
 
     sql = f"""
         SELECT
-            {CLUSTER_EXPR} AS cluster,
             partition,
             benchmark_name,
             epoch_timestamp,

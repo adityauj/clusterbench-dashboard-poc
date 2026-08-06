@@ -1,5 +1,5 @@
 """AppTest-based regression test for Fix 2: filters.render() reads the DB
-(cluster/partition map, benchmark list) before views/distributions.py's own
+(partition list, benchmark list) before views/distributions.py's own
 try/except duckdb.Error even runs, so a DB read failure there used to show a
 raw traceback with no sidebar at all -- the user couldn't even change
 filters to recover. This exercises the real page script end to end (via
@@ -29,14 +29,14 @@ def test_sidebar_shows_friendly_error_when_db_missing(monkeypatch, tmp_path):
     assert [e.value for e in at.error] == [
         "Couldn't read results.db, retry in a moment."
     ]
-    # Sidebar still renders -- all three multiselects present, just with
+    # The filter widgets still render -- both multiselects present, just with
     # empty option lists (degraded, not vanished).
-    assert len(at.multiselect) == 3
+    assert len(at.multiselect) == 2
     for ms in at.multiselect:
         assert ms.options == []
     # is_ready() must be False in this state: no combination of empty-option
     # multiselects can produce a selection, so the gate message still shows
     # and no query is attempted.
-    assert "Select Cluster, Partition, and Benchmark to see data." in [
+    assert "Select Partition and Benchmark to see data." in [
         i.value for i in at.info
     ]
