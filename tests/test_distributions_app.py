@@ -51,17 +51,6 @@ def test_filters_selected_shows_row_count_and_five_charts():
     assert at.caption[0].value.endswith("rows")
 
 
-def test_color_by_switches_to_non_none_option():
-    at = _run_app()
-    _select_filters(at)
-
-    at.selectbox(key="color_by").select("Partition")
-    at.run(timeout=30)
-
-    assert not at.exception
-    assert at.selectbox(key="color_by").value == "Partition"
-
-
 def test_zero_row_selection_shows_no_data_message():
     at = _run_app()
     at.multiselect(key="filter_partitions").select("a100")
@@ -89,31 +78,57 @@ def test_from_after_to_shows_warning():
     ]
 
 
-# --- Fix 5: Color-by selection survives a zero-row round trip ---
-
-
-def test_color_by_selection_survives_zero_row_round_trip():
+def test_no_color_by_control_exists():
+    """Grouping is implicit in the selection now -- one (partition, benchmark)
+    pair is one distribution, several overlay -- so there is nothing to pick."""
     at = _run_app()
     _select_filters(at)
 
-    at.selectbox(key="color_by").select("Partition")
-    at.run(timeout=30)
-    assert at.selectbox(key="color_by").value == "Partition"
-
-    # Swap to a zero-row combination (a100 doesn't run GPU_SGEMM) and back.
-    # Unselect+select are queued together before a single .run() so the
-    # two required filters stay non-empty throughout -- otherwise
-    # is_ready() would briefly go False and the widget simply wouldn't be
-    # instantiated that pass, which is a separate, expected reset and not
-    # what this test is protecting against.
-    at.multiselect(key="filter_benchmarks").unselect("HPL")
-    at.multiselect(key="filter_benchmarks").select("GPU_SGEMM")
-    at.run(timeout=30)
-    assert [i.value for i in at.info] == ["No data for this selection."]
-    assert at.selectbox(key="color_by").value == "Partition"
-
-    at.multiselect(key="filter_benchmarks").unselect("GPU_SGEMM")
-    at.multiselect(key="filter_benchmarks").select("HPL")
-    at.run(timeout=30)
     assert not at.exception
-    assert at.selectbox(key="color_by").value == "Partition"
+    assert len(at.selectbox) == 0
+
+
+def test_zero_reading_caption_appears_for_a_metric_full_of_zeros():
+    at = _run_app()
+    # a100/HPL has temperature_c = 0 on every row: the bars keep the spike at
+    # zero, and the caption has to say the statistics ignored it.
+    _select_filters(at, partition="a100", benchmark="HPL")
+
+    assert not at.exception
+    captions = [c.value for c in at.caption]
+    assert any(
+        "rows read 0 — shown in the chart, excluded from the statistics." in c
+        for c in captions
+    )
+
+
+def test_many_groups_caption_tells_the_reader_to_narrow_the_filters():
+    at = _run_app()
+    at.multiselect(key="filter_partitions").select("a100")
+    at.multiselect(key="filter_partitions").select("a40")
+    at.multiselect(key="filter_partitions").select("h100")
+    at.multiselect(key="filter_partitions").select("preempt")
+    at.run(timeout=60)
+    at.multiselect(key="filter_benchmarks").select("HPL")
+    at.multiselect(key="filter_benchmarks").select("STREAM")
+    at.multiselect(key="filter_benchmarks").select("GPU_DGEMM")
+    at.run(timeout=60)
+
+    assert not at.exception
+    captions = [c.value for c in at.caption]
+    assert any(
+        "narrow the Partition or Benchmark filter to compare fewer." in c
+        for c in captions
+    )
+
+
+def test_five_charts_still_render_when_groups_overlay():
+    at = _run_app()
+    at.multiselect(key="filter_partitions").select("a100")
+    at.multiselect(key="filter_partitions").select("a40")
+    at.run(timeout=60)
+    at.multiselect(key="filter_benchmarks").select("HPL")
+    at.run(timeout=60)
+
+    assert not at.exception
+    assert len(at.get("plotly_chart")) == 5

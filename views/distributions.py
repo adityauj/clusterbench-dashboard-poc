@@ -6,6 +6,7 @@ import streamlit as st
 import charts
 import db
 import filters
+import stats
 
 METRICS = [
     ("Benchmark Score", "benchmark_score"),
@@ -15,11 +16,9 @@ METRICS = [
     ("Temperature", "temperature_c"),
 ]
 
-COLOR_OPTIONS = {
-    "None": None,
-    "Partition": "partition",
-    "Benchmark": "benchmark_name",
-}
+# A group is one (partition, benchmark) pair. There is no "Color by" control:
+# the selection already says what to compare.
+GROUP_COLUMN = "group"
 
 st.title("Distributions")
 
@@ -29,15 +28,6 @@ if not filters.is_ready():
     st.info("Select Partition and Benchmark to see data.")
 else:
     partitions, benchmarks, date_from, date_to = filters.get_selection()
-
-    # Rendered as soon as filters are ready, regardless of date validity or
-    # query outcome — a stable key keeps the choice in st.session_state so it
-    # survives reruns. Previously this selectbox only existed inside the
-    # non-empty-results branch below, so a selection that returned zero rows
-    # made Streamlit drop the widget's state and the choice silently reverted
-    # to "None" the next time results came back.
-    color_label = st.selectbox("Color by", list(COLOR_OPTIONS.keys()), key="color_by")
-    color_column = COLOR_OPTIONS[color_label]
 
     if not db.is_valid_date_range(date_from, date_to):
         st.warning("From date must be on or before To date.")
@@ -53,8 +43,35 @@ else:
             else:
                 st.caption(f"{len(df):,} rows")
 
+                df = df.assign(**{
+                    GROUP_COLUMN: df["partition"] + " · " + df["benchmark_name"]
+                })
+                group_count = df[GROUP_COLUMN].nunique()
+                if group_count > charts.MAX_STATS_BLOCK_GROUPS:
+                    # Nothing is dropped from the charts, but viridis samples
+                    # stop being distinguishable this far out and the in-chart
+                    # stats block would overflow, so say so rather than
+                    # silently rendering mush.
+                    st.caption(
+                        f"{group_count} groups overlaid — narrow the Partition "
+                        "or Benchmark filter to compare fewer."
+                    )
+
                 columns = st.columns(2)
                 for i, (label, metric_column) in enumerate(METRICS):
                     with columns[i % 2]:
-                        fig = charts.build_histogram(df, metric_column, label, color_column)
+                        fig = charts.build_distribution(
+                            df, metric_column, label, GROUP_COLUMN
+                        )
                         st.plotly_chart(fig)
+
+                        # Zeros mean "no reading was reported" and are numerous
+                        # on some metrics. They stay in the bars, so the caption
+                        # is what stops the median line looking wrong.
+                        summary = stats.metric_stats(df[metric_column].to_numpy())
+                        if summary["zero_count"]:
+                            st.caption(
+                                f"{summary['zero_count']:,} of {summary['total']:,} "
+                                "rows read 0 — shown in the chart, excluded from "
+                                "the statistics."
+                            )
