@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import plotly.colors
 import plotly.graph_objects as go
@@ -5,9 +7,28 @@ import plotly.graph_objects as go
 import stats
 
 BIN_COUNT = 50
+MIN_BIN_COUNT = 5
 MAX_STATS_BLOCK_GROUPS = 6
 COLORSCALE = "Viridis"
 MEDIAN_LINE_COLOR = "#444444"
+
+
+def bin_count(n):
+    """Bins for n values: ceil(sqrt(n)), clamped to [MIN_BIN_COUNT, BIN_COUNT].
+
+    A single node contributes on the order of ten runs, and ten values across
+    fifty bins is ten count-1 bars -- a picket fence, not a distribution.
+
+    The rule applies to every caller, not just the Node page: the problem
+    belongs to the sample size, not to the page asking, and two binning rules
+    would stop the Node page's histogram matching the Histograms page it is
+    supposed to mirror. Fifty bins are still reached at 2,500 samples, which
+    any wide selection clears.
+    """
+    if n <= 0:
+        return MIN_BIN_COUNT
+    return int(min(BIN_COUNT, max(MIN_BIN_COUNT, math.ceil(math.sqrt(n)))))
+
 
 # Top-right of the plot area, right-aligned, sitting just above the frame.
 _STATS_BLOCK_POSITION = dict(
@@ -37,11 +58,12 @@ def build_distribution(df, metric_column, label, group_column=None):
     zero has no median, so it gets no line and reads N/A in the block.
     """
     # Edges span every value in the selection, zeros included, because zeros
-    # remain in the chart. Fixed bin count, not numpy's 'auto': Freedman-
+    # remain in the chart. An explicit count, not numpy's 'auto': Freedman-
     # Diaconis on 40k rows yields hundreds of bins, which turns the shape into
-    # noise and makes the per-bar colour meaningless.
+    # noise and makes the per-bar colour meaningless. See bin_count for why
+    # the count is not simply fixed at fifty.
     edges = np.histogram_bin_edges(
-        df[metric_column].to_numpy(dtype="float64"), bins=BIN_COUNT
+        df[metric_column].to_numpy(dtype="float64"), bins=bin_count(len(df))
     )
     centers = (edges[:-1] + edges[1:]) / 2
     widths = np.diff(edges)

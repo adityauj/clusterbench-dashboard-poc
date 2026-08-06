@@ -35,8 +35,33 @@ def test_build_distribution_keeps_zero_rows_in_the_bars():
     assert sum(fig.data[0].y) == 7
 
 
-def test_build_distribution_uses_fifty_bins():
+def test_bin_count_is_the_square_root_clamped_to_the_bounds():
+    # ceil(sqrt(n)), so ten values give a handful of bins rather than ten
+    # count-1 bars in a fifty-bin picket fence.
+    assert charts.bin_count(100) == 10
+    assert charts.bin_count(2401) == 49
+    assert charts.bin_count(2500) == charts.BIN_COUNT
+
+
+def test_bin_count_never_goes_below_the_floor():
+    assert charts.bin_count(1) == charts.MIN_BIN_COUNT
+    assert charts.bin_count(0) == charts.MIN_BIN_COUNT
+
+
+def test_bin_count_never_goes_above_fifty():
+    assert charts.bin_count(5000) == charts.BIN_COUNT
+    assert charts.bin_count(10_000_000) == charts.BIN_COUNT
+
+
+def test_build_distribution_bins_a_small_sample_at_the_floor():
+    # SAMPLE has seven values: ceil(sqrt(7)) is 3, below the floor.
     fig = charts.build_distribution(_dist_df(SAMPLE), "temperature_c", "Temperature")
+    assert len(fig.data[0].y) == charts.MIN_BIN_COUNT
+
+
+def test_build_distribution_bins_a_large_sample_at_fifty():
+    values = [float(v % 97) + 1.0 for v in range(3000)]
+    fig = charts.build_distribution(_dist_df(values), "temperature_c", "Temperature")
     assert len(fig.data[0].y) == charts.BIN_COUNT
 
 
