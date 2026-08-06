@@ -18,7 +18,7 @@ SPEC = filters.Spec(
     required=("partition", "benchmark"),
 )
 
-st.title("Distributions")
+st.title("Histograms")
 
 filters.render(SPEC)
 

@@ -105,7 +105,7 @@ def build_distribution(df, metric_column, label, group_column=None):
             f"{name}   {_group_stats_text(summary)}" for name, summary in summaries
         ))
     # Past MAX_STATS_BLOCK_GROUPS the block is dropped: seven or more lines
-    # overflow the plot area. views/distributions.py captions the page instead.
+    # overflow the plot area. views/histograms.py captions the page instead.
 
     fig.update_layout(
         title=label,

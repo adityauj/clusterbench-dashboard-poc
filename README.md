@@ -2,7 +2,7 @@
 
 A Streamlit dashboard for reading HPC benchmark regression data: pick a partition, a benchmark and a date range, and see how performance, power and thermals are distributed — with the median, the spread around it, and the density of each region of the distribution.
 
-Proof of concept. One page (Distributions) so far; the page navigation is already in place for more.
+Proof of concept. One page (Histograms) so far; the page navigation is already in place for more.
 
 ## Requirements
 
@@ -80,7 +80,7 @@ filters.py              the horizontal filter row; owns its st.session_state key
 stats.py                median, range, fluctuation %; pure — no Streamlit, Plotly or DB
 charts.py               Plotly figures; numpy binning, viridis, median lines, annotations
 views/
-  distributions.py      the page: what to draw, and the captions
+  histograms.py         the page: what to draw, and the captions
 ```
 
 Each file has one job, and the layering is one-directional: `views` → `charts`/`stats`/`db`/`filters`, with `stats.py` at the bottom depending on nothing but numpy.
@@ -105,7 +105,7 @@ Three layers:
 
 - **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_config.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure.
 - **Query tests** — `tests/test_db.py`, against a temp-file fixture database, including a concurrency regression test and timezone-stability tests that run the same query under three `TZ` values.
-- **Page tests** — `tests/test_distributions_app.py`, `tests/test_filters_error_handling.py`, driving the real page script through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`.
+- **Page tests** — `tests/test_histograms_app.py`, `tests/test_filters_error_handling.py`, driving the real page script through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`.
 
 The root [conftest.py](conftest.py) is empty on purpose: its presence is what puts the repo root on `sys.path` so tests can import the top-level modules. Don't delete it.
 

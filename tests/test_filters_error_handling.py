@@ -1,5 +1,5 @@
 """AppTest-based regression test for Fix 2: filters.render() reads the DB
-(partition list, benchmark list) before views/distributions.py's own
+(partition list, benchmark list) before views/histograms.py's own
 try/except duckdb.Error even runs, so a DB read failure there used to show a
 raw traceback with no filter widgets at all -- the user couldn't even change
 filters to recover. This exercises the real page script end to end (via
@@ -22,7 +22,7 @@ def _clear_caches():
 def test_shows_friendly_error_when_db_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "RESULTS_DB_PATH", str(tmp_path / "does-not-exist.db"))
 
-    at = AppTest.from_file("../views/distributions.py")
+    at = AppTest.from_file("../views/histograms.py")
     at.run(timeout=30)
 
     assert not at.exception
@@ -50,7 +50,7 @@ def test_filter_widgets_are_not_in_the_sidebar():
     at.sidebar returns empty element lists (rather than raising) once the app
     has run, so this reads as 0 and not as an error.
     """
-    at = AppTest.from_file("../views/distributions.py")
+    at = AppTest.from_file("../views/histograms.py")
     at.run(timeout=30)
 
     assert not at.exception

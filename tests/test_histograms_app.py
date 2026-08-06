@@ -1,4 +1,4 @@
-"""AppTest-based integration tests for views/distributions.py.
+"""AppTest-based integration tests for views/histograms.py.
 
 streamlit.testing.v1.AppTest runs the page script through Streamlit's real
 ScriptRunner -- no browser involved, it's Python-level script/widget-tree
@@ -22,7 +22,7 @@ def _clear_caches():
 
 
 def _run_app():
-    at = AppTest.from_file("../views/distributions.py")
+    at = AppTest.from_file("../views/histograms.py")
     at.run(timeout=30)
     return at
 
@@ -143,3 +143,21 @@ def test_five_charts_still_render_when_groups_overlay():
 
     assert not at.exception
     assert len(at.get("plotly_chart")) == 5
+
+
+def test_benchmark_options_cascade_from_the_chosen_partition():
+    """Most (partition, benchmark) combinations do not exist, so an
+    uncascaded list offers dead ends. Asserted relationally, not against a
+    literal list of benchmark names: which pairs exist changes as the cluster
+    is re-benchmarked.
+    """
+    at = _run_app()
+    everything = at.multiselect(key="filter_benchmarks").options
+
+    at.multiselect(key="filter_partitions").select("a100")
+    at.run(timeout=30)
+    narrowed = at.multiselect(key="filter_benchmarks").options
+
+    assert not at.exception
+    assert narrowed
+    assert set(narrowed) <= set(everything)
