@@ -13,14 +13,23 @@ import stats
 # the selection already says what to compare.
 GROUP_COLUMN = "group"
 
+SPEC = filters.Spec(
+    cap_mode="no_cap", partition="multi", benchmark="multi", dates=True,
+    required=("partition", "benchmark"),
+)
+
 st.title("Distributions")
 
-filters.render()
+filters.render(SPEC)
 
-if not filters.is_ready():
+if not filters.is_ready(SPEC):
     st.info("Select Partition and Benchmark to see data.")
 else:
-    partitions, benchmarks, date_from, date_to = filters.get_selection()
+    selection = filters.get_selection(SPEC)
+    partitions = selection["partition"]
+    benchmarks = selection["benchmark"]
+    date_from = selection["date_from"]
+    date_to = selection["date_to"]
 
     if not db.is_valid_date_range(date_from, date_to):
         st.warning("From date must be on or before To date.")

@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 
 import duckdb
 import streamlit as st
@@ -7,30 +8,152 @@ import db
 
 PARTITION_KEY = "filter_partitions"
 BENCHMARK_KEY = "filter_benchmarks"
+NODE_KEY = "filter_nodes"
 DATE_FROM_KEY = "filter_date_from"
 DATE_TO_KEY = "filter_date_to"
+GPU_MEDIAN_KEY = "filter_gpu_median"
+NODE_SEARCH_KEY = "filter_node_search"
+
+# Which session-state key each widget name owns. One mapping, used by
+# readiness, selection and pruning alike, so the three cannot disagree.
+KEYS = {
+    "partition": PARTITION_KEY,
+    "benchmark": BENCHMARK_KEY,
+    "node": NODE_KEY,
+}
 
 
-def render():
-    """Renders the filter widgets. Reads/writes st.session_state under
-    PARTITION_KEY/BENCHMARK_KEY/DATE_FROM_KEY/DATE_TO_KEY.
+@dataclass(frozen=True)
+class Spec:
+    """What one page wants from the filter bar.
 
-    The partition/benchmark lookups run before the page's own try/except
-    (they're needed to draw the widgets at all), so a DB read failure here is
-    handled locally: show a friendly error and fall back to empty option lists
-    rather than letting a raw traceback replace the whole page and leave the
-    user with no way to retry. The error renders inline above the bar -- there
-    is no sidebar that could survive independently of the page body.
+    partition/node/benchmark are "single", "multi" or None (widget absent).
+    `required` names the widgets that must hold a value before the page
+    queries anything -- is_ready is derived from it rather than hand-written
+    per page, which is what stops six pages drifting apart on when they start
+    querying.
+
+    The session-state keys are module constants shared by every page, so a
+    Partition chosen on one page survives a switch to another, and one page
+    can hand off to another simply by writing them (see seed()).
+    """
+
+    cap_mode: str = "no_cap"
+    partition: str | None = None
+    node: str | None = None
+    benchmark: str | None = None
+    dates: bool = False
+    gpu_median_toggle: bool = False
+    required: tuple = ()
+
+
+def selected(key, cardinality):
+    """The current selection for one widget, always as a list.
+
+    Single-select stores a scalar and multiselect stores a list; the cascading
+    lookups take a tuple either way, so the shapes are normalised here rather
+    than at every call site.
+    """
+    value = st.session_state.get(key)
+    if value is None:
+        return []
+    if cardinality == "single":
+        return [value]
+    return list(value)
+
+
+def prune(spec, options):
+    """Drops session-state values that are no longer valid options.
+
+    Cascading means an option list can shrink under a selection that is
+    already stored -- pick a partition that never ran the benchmark you had
+    chosen and that benchmark disappears from the list. Streamlit would keep
+    the stale value and the page would query for rows that cannot exist, with
+    nothing on screen to explain why. This has to run before the widget is
+    constructed, because the widget takes its value from session state.
+
+    A widget with no option list this run (a DB read failed, or the spec does
+    not include it) is left alone: wiping a selection because the database was
+    briefly unreachable would lose work the reader can still use.
+    """
+    for name, cardinality in (
+        ("partition", spec.partition),
+        ("benchmark", spec.benchmark),
+        ("node", spec.node),
+    ):
+        if not cardinality or name not in options:
+            continue
+        key = KEYS[name]
+        valid = options[name]
+        current = st.session_state.get(key)
+        if cardinality == "single":
+            if current is not None and current not in valid:
+                st.session_state[key] = None
+        elif current:
+            kept = [v for v in current if v in valid]
+            if kept != list(current):
+                st.session_state[key] = kept
+
+
+def is_ready(spec):
+    """True once every widget named in spec.required holds a value."""
+    return all(
+        bool(st.session_state.get(KEYS[name])) for name in spec.required
+    )
+
+
+def get_selection(spec):
+    """The current selection as a dict.
+
+    A "single" widget gives a scalar or None; a "multi" widget gives a tuple,
+    which is hashable and so can be passed straight to an st.cache_data
+    -decorated query. A widget the spec omits reads None.
+    """
+    return {
+        "partition": _value(PARTITION_KEY, spec.partition),
+        "benchmark": _value(BENCHMARK_KEY, spec.benchmark),
+        "node": _value(NODE_KEY, spec.node),
+        "date_from": st.session_state.get(DATE_FROM_KEY) if spec.dates else None,
+        "date_to": st.session_state.get(DATE_TO_KEY) if spec.dates else None,
+        "gpu_median": bool(st.session_state.get(GPU_MEDIAN_KEY)),
+    }
+
+
+def _value(key, cardinality):
+    if cardinality is None:
+        return None
+    if cardinality == "single":
+        return st.session_state.get(key)
+    return tuple(st.session_state.get(key) or ())
+
+
+def _options(spec):
+    """Reads the option list for each widget the spec asks for, cascading:
+    benchmarks are narrowed by the chosen partitions."""
+    options = {}
+    if spec.partition:
+        options["partition"] = db.get_partitions(spec.cap_mode)
+    partitions = tuple(selected(PARTITION_KEY, spec.partition))
+    if spec.benchmark:
+        options["benchmark"] = db.get_benchmarks(spec.cap_mode, partitions)
+    return options
+
+
+def render(spec):
+    """Renders the filter bar this page's spec asks for.
+
+    The option lookups run before the page's own try/except (they're needed to
+    draw the widgets at all), so a DB read failure here is handled locally:
+    show a friendly error and fall back to empty option lists rather than
+    letting a raw traceback replace the whole page and leave the reader with
+    no way to retry. The error renders inline above the bar -- there is no
+    sidebar that could survive independently of the page body.
     """
     try:
-        all_partitions = db.get_partitions("no_cap")
-        all_benchmarks = db.get_benchmarks("no_cap", tuple(
-            st.session_state.get(PARTITION_KEY, [])
-        ))
+        options = _options(spec)
     except duckdb.Error:
         logging.exception("Failed to read results.db for the filter widgets")
-        all_partitions = []
-        all_benchmarks = []
+        options = {}
         read_failed = True
     else:
         read_failed = False
@@ -38,41 +161,58 @@ def render():
     if read_failed:
         st.error("Couldn't read results.db, retry in a moment.")
 
+    prune(spec, options)
+
     # One horizontal row under the page tabs, in the order the reader scans:
     # what machine, what benchmark, what time span, then the action.
     # vertical_alignment="bottom" is what puts the button on the same baseline
     # as the inputs -- without it the button floats level with their labels.
-    partition_col, benchmark_col, from_col, to_col, refresh_col = st.columns(
-        [2, 2, 1.4, 1.4, 1], vertical_alignment="bottom"
-    )
-    with partition_col:
-        st.multiselect("Partition", all_partitions, key=PARTITION_KEY)
-    with benchmark_col:
-        st.multiselect("Benchmark", all_benchmarks, key=BENCHMARK_KEY)
-    with from_col:
+    slots = _slots(spec)
+    columns = st.columns([width for _, width in slots], vertical_alignment="bottom")
+    for column, (name, _width) in zip(columns, slots):
+        with column:
+            _render_slot(name, spec, options)
+
+
+def _slots(spec):
+    """(name, relative width) for each widget this page shows, left to right."""
+    slots = []
+    if spec.partition:
+        slots.append(("partition", 2))
+    if spec.benchmark:
+        slots.append(("benchmark", 2))
+    if spec.dates:
+        slots.append(("from", 1.4))
+        slots.append(("to", 1.4))
+    slots.append(("refresh", 1))
+    return slots
+
+
+def _render_slot(name, spec, options):
+    if name == "partition":
+        _selection_widget(
+            "Partition", PARTITION_KEY, spec.partition,
+            options.get("partition", []),
+        )
+    elif name == "benchmark":
+        _selection_widget(
+            "Benchmark", BENCHMARK_KEY, spec.benchmark,
+            options.get("benchmark", []),
+        )
+    elif name == "from":
         st.date_input("From", value=None, key=DATE_FROM_KEY)
-    with to_col:
+    elif name == "to":
         st.date_input("To", value=None, key=DATE_TO_KEY)
-    with refresh_col:
+    elif name == "refresh":
         if st.button("Refresh", key="filter_refresh"):
             st.cache_data.clear()
 
 
-def is_ready():
-    """True once Partition and Benchmark each have at least one selection."""
-    return bool(
-        st.session_state.get(PARTITION_KEY)
-        and st.session_state.get(BENCHMARK_KEY)
-    )
-
-
-def get_selection():
-    """Returns (partitions, benchmarks, date_from, date_to). The first two are
-    tuples (hashable, for st.cache_data); the last two are datetime.date or None.
-    """
-    return (
-        tuple(st.session_state.get(PARTITION_KEY, [])),
-        tuple(st.session_state.get(BENCHMARK_KEY, [])),
-        st.session_state.get(DATE_FROM_KEY),
-        st.session_state.get(DATE_TO_KEY),
-    )
+def _selection_widget(label, key, cardinality, options):
+    if cardinality == "single":
+        st.selectbox(
+            label, options, index=None, key=key,
+            placeholder=f"Choose {label.lower()}",
+        )
+    else:
+        st.multiselect(label, options, key=key)
