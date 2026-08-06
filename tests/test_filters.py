@@ -187,3 +187,57 @@ def test_selection_of_a_single_widget_survives_a_list_from_another_page():
     assert selection["partition"] == "a100"
     assert selection["node"] == "a0121"
     assert selection["benchmark"] == "HPL"
+
+
+NODES = [f"n{i:04d}" for i in range(120)] + ["h22-04", "h22-05"]
+
+
+def test_visible_nodes_caps_the_rendered_list():
+    shown, total = filters.visible_nodes(NODES, search="")
+    assert len(shown) == filters.NODE_OPTION_LIMIT
+    assert total == len(NODES)
+
+
+def test_visible_nodes_filters_by_a_case_insensitive_substring():
+    shown, total = filters.visible_nodes(NODES, search="H22")
+    assert shown == ["h22-04", "h22-05"]
+    assert total == 2
+
+
+def test_visible_nodes_returns_everything_when_it_fits():
+    shown, total = filters.visible_nodes(["a", "b"], search="")
+    assert shown == ["a", "b"]
+    assert total == 2
+
+
+def test_visible_nodes_always_keeps_the_current_selection():
+    # Streamlit raises if a widget's stored value is absent from its options,
+    # so the cap must never be allowed to hide the selection itself.
+    shown, _total = filters.visible_nodes(NODES, search="", selected="h22-05")
+    assert "h22-05" in shown
+
+
+def test_visible_nodes_ignores_a_selection_that_is_not_a_real_node():
+    # A stale hand-off names a node from another partition. prune() clears it;
+    # this makes sure it is not resurrected into the option list first.
+    shown, _total = filters.visible_nodes(NODES, search="", selected="gone")
+    assert "gone" not in shown
+
+
+def test_visible_nodes_ignores_surrounding_whitespace_in_the_search():
+    shown, _total = filters.visible_nodes(NODES, search="  h22-04  ")
+    assert shown == ["h22-04"]
+
+
+def test_seed_writes_the_widget_keys():
+    filters.seed(partition="multinode", node="f0122", benchmark="HPL")
+    assert st.session_state[filters.PARTITION_KEY] == "multinode"
+    assert st.session_state[filters.NODE_KEY] == "f0122"
+    assert st.session_state[filters.BENCHMARK_KEY] == "HPL"
+
+
+def test_seed_leaves_unnamed_keys_alone():
+    st.session_state[filters.BENCHMARK_KEY] = "STREAM"
+    filters.seed(partition="cpu")
+    assert st.session_state[filters.PARTITION_KEY] == "cpu"
+    assert st.session_state[filters.BENCHMARK_KEY] == "STREAM"

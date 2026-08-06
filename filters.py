@@ -14,6 +14,12 @@ DATE_TO_KEY = "filter_date_to"
 GPU_MEDIAN_KEY = "filter_gpu_median"
 NODE_SEARCH_KEY = "filter_node_search"
 
+# How many node options are rendered at once. Not sized to today's largest
+# partition -- it exists so the widget stays usable as the node count grows,
+# which is why the caption reports the true total rather than hiding the
+# truncation.
+NODE_OPTION_LIMIT = 50
+
 # Which session-state key each widget name owns. One mapping, used by
 # readiness, selection and pruning alike, so the three cannot disagree.
 KEYS = {
@@ -112,6 +118,46 @@ def prune(spec, options):
             st.session_state[key] = kept
 
 
+def visible_nodes(all_nodes, search, selected=None):
+    """The node options actually rendered, and how many matched in total.
+
+    Streamlit's selectbox filters as you type, but it renders every option it
+    is given; a partition with a thousand nodes makes that a thousand-item
+    list. The search box narrows first and the cap bounds what is drawn.
+
+    The current selection is always kept: Streamlit raises if a widget's
+    stored value is absent from its options, so the cap must never be allowed
+    to hide the selection itself. A value that is not a real node is left out
+    -- prune() is what clears it.
+    """
+    term = (search or "").strip().lower()
+    matches = [n for n in all_nodes if term in n.lower()] if term else list(all_nodes)
+    shown = matches[:NODE_OPTION_LIMIT]
+    if selected is not None and selected in all_nodes and selected not in shown:
+        shown = [selected] + shown
+    return shown, len(matches)
+
+
+def seed(partition=None, node=None, benchmark=None):
+    """Pre-sets the filter widgets, for one page handing off to another.
+
+    Every page reads the same session-state keys, so seeding is just writing
+    them; the caller then calls st.switch_page. Values written here are
+    scalars, for a single-select destination such as the Node page.
+
+    A seeded value that does not exist on the destination is removed by
+    prune() during render, so a stale hand-off degrades to an unset filter
+    rather than to an empty chart with no explanation.
+    """
+    for key, value in (
+        (PARTITION_KEY, partition),
+        (NODE_KEY, node),
+        (BENCHMARK_KEY, benchmark),
+    ):
+        if value is not None:
+            st.session_state[key] = value
+
+
 def is_ready(spec):
     """True once every widget named in spec.required holds a value."""
     return all(
@@ -147,13 +193,21 @@ def _value(key, cardinality):
 
 def _options(spec):
     """Reads the option list for each widget the spec asks for, cascading:
-    benchmarks are narrowed by the chosen partitions."""
+    benchmarks are narrowed by the chosen partitions, nodes by both."""
     options = {}
     if spec.partition:
         options["partition"] = db.get_partitions(spec.cap_mode)
     partitions = tuple(selected(PARTITION_KEY, spec.partition))
     if spec.benchmark:
         options["benchmark"] = db.get_benchmarks(spec.cap_mode, partitions)
+    benchmarks = tuple(selected(BENCHMARK_KEY, spec.benchmark))
+    if spec.node:
+        options["node"] = db.get_nodes(spec.cap_mode, partitions, benchmarks)
+    if spec.gpu_median_toggle:
+        # Whether there are per-GPU rows to collapse is a property of the data,
+        # not of the benchmark's name: a naming convention like "GPU_*" would
+        # be one more thing to keep in step as benchmarks are added.
+        options["gpu_ids"] = db.get_gpu_ids(spec.cap_mode, partitions, benchmarks)
     return options
 
 
@@ -185,23 +239,32 @@ def render(spec):
     # what machine, what benchmark, what time span, then the action.
     # vertical_alignment="bottom" is what puts the button on the same baseline
     # as the inputs -- without it the button floats level with their labels.
-    slots = _slots(spec)
+    slots = _slots(spec, options)
     columns = st.columns([width for _, width in slots], vertical_alignment="bottom")
     for column, (name, _width) in zip(columns, slots):
         with column:
             _render_slot(name, spec, options)
 
 
-def _slots(spec):
-    """(name, relative width) for each widget this page shows, left to right."""
+def _slots(spec, options):
+    """(name, relative width) for each widget this page shows, left to right.
+
+    The search box sits immediately before the Node box it narrows. The GPU
+    toggle appears only when the current selection actually has per-GPU rows.
+    """
     slots = []
     if spec.partition:
         slots.append(("partition", 2))
+    if spec.node:
+        slots.append(("node_search", 1.4))
+        slots.append(("node", 2))
     if spec.benchmark:
         slots.append(("benchmark", 2))
     if spec.dates:
         slots.append(("from", 1.4))
         slots.append(("to", 1.4))
+    if spec.gpu_median_toggle and options.get("gpu_ids"):
+        slots.append(("gpu_median", 1.6))
     slots.append(("refresh", 1))
     return slots
 
@@ -217,10 +280,24 @@ def _render_slot(name, spec, options):
             "Benchmark", BENCHMARK_KEY, spec.benchmark,
             options.get("benchmark", []),
         )
+    elif name == "node_search":
+        st.text_input("Node search", key=NODE_SEARCH_KEY, placeholder="substring")
+    elif name == "node":
+        all_nodes = options.get("node", [])
+        shown, total = visible_nodes(
+            all_nodes,
+            st.session_state.get(NODE_SEARCH_KEY, ""),
+            st.session_state.get(NODE_KEY),
+        )
+        _selection_widget("Node", NODE_KEY, spec.node, shown)
+        if total > len(shown):
+            st.caption(f"showing {len(shown)} of {total} — type to narrow")
     elif name == "from":
         st.date_input("From", value=None, key=DATE_FROM_KEY)
     elif name == "to":
         st.date_input("To", value=None, key=DATE_TO_KEY)
+    elif name == "gpu_median":
+        st.toggle("Median across GPUs", key=GPU_MEDIAN_KEY)
     elif name == "refresh":
         if st.button("Refresh", key="filter_refresh"):
             st.cache_data.clear()
