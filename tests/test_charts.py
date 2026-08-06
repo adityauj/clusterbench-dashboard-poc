@@ -43,6 +43,16 @@ def test_bin_count_is_the_square_root_clamped_to_the_bounds():
     assert charts.bin_count(2500) == charts.BIN_COUNT
 
 
+def test_bin_count_rounds_up_rather_than_down():
+    # Every other n asserted here is a perfect square or lands outside the
+    # clamp, where ceil and floor agree -- so without this case, changing
+    # math.ceil to math.floor would leave the whole suite green while the bin
+    # count came out one short for every n that is not a perfect square.
+    # sqrt(101) is 10.05: ceil gives 11, floor gives 10, and neither clamp
+    # fires.
+    assert charts.bin_count(101) == 11
+
+
 def test_bin_count_never_goes_below_the_floor():
     assert charts.bin_count(1) == charts.MIN_BIN_COUNT
     assert charts.bin_count(0) == charts.MIN_BIN_COUNT
