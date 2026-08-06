@@ -130,3 +130,60 @@ def test_prune_keeps_the_still_valid_part_of_a_narrowed_selection():
     st.session_state[filters.BENCHMARK_KEY] = ["HPL", "GPU_SGEMM"]
     filters.prune(MULTI, {"benchmark": ["HPL"]})
     assert st.session_state[filters.BENCHMARK_KEY] == ["HPL"]
+
+
+def test_selected_is_empty_when_the_spec_omits_the_widget():
+    # A page that shows no Node box must not filter by a node left behind by
+    # a page that did -- it would narrow a cascade by a dimension the reader
+    # cannot see or clear.
+    st.session_state[filters.NODE_KEY] = "a0121"
+    assert filters.selected(filters.NODE_KEY, None) == []
+
+
+def test_selected_normalises_a_scalar_left_by_a_single_select_page():
+    # The bug this guards: list("a100") is ['a', '1', '0', '0'], which reaches
+    # DuckDB as four one-character partition names and returns nothing.
+    st.session_state[filters.PARTITION_KEY] = "a100"
+    assert filters.selected(filters.PARTITION_KEY, "multi") == ["a100"]
+
+
+def test_selected_normalises_a_list_left_by_a_multi_select_page():
+    st.session_state[filters.PARTITION_KEY] = ["a100", "a40"]
+    assert filters.selected(filters.PARTITION_KEY, "single") == ["a100", "a40"]
+
+
+def test_prune_converts_a_multi_selection_to_a_scalar_for_a_single_page():
+    # Histograms stores a list; the Node page reads the same key as a scalar.
+    st.session_state[filters.PARTITION_KEY] = ["a100", "a40"]
+    filters.prune(SINGLE, {"partition": ["a100", "a40"]})
+    assert st.session_state[filters.PARTITION_KEY] == "a100"
+
+
+def test_prune_converts_a_scalar_selection_to_a_list_for_a_multi_page():
+    st.session_state[filters.PARTITION_KEY] = "a100"
+    filters.prune(MULTI, {"partition": ["a100", "a40"]})
+    assert st.session_state[filters.PARTITION_KEY] == ["a100"]
+
+
+def test_prune_clears_a_single_widget_when_nothing_carried_over_survives():
+    st.session_state[filters.PARTITION_KEY] = ["a100", "a40"]
+    filters.prune(SINGLE, {"partition": ["h100"]})
+    assert st.session_state[filters.PARTITION_KEY] is None
+
+
+def test_selection_of_a_multi_widget_survives_a_scalar_from_another_page():
+    st.session_state[filters.PARTITION_KEY] = "a100"
+    st.session_state[filters.BENCHMARK_KEY] = "HPL"
+    selection = filters.get_selection(MULTI)
+    assert selection["partition"] == ("a100",)
+    assert selection["benchmark"] == ("HPL",)
+
+
+def test_selection_of_a_single_widget_survives_a_list_from_another_page():
+    st.session_state[filters.PARTITION_KEY] = ["a100", "a40"]
+    st.session_state[filters.NODE_KEY] = ["a0121"]
+    st.session_state[filters.BENCHMARK_KEY] = ["HPL"]
+    selection = filters.get_selection(SINGLE)
+    assert selection["partition"] == "a100"
+    assert selection["node"] == "a0121"
+    assert selection["benchmark"] == "HPL"

@@ -47,19 +47,34 @@ class Spec:
     required: tuple = ()
 
 
+def _as_list(value):
+    """The stored value as a list, whatever shape it was stored in.
+
+    Streamlit stores a multiselect's value as a list and a selectbox's as a
+    scalar, and every page shares these keys. Switching pages therefore hands
+    each function a value in the other page's shape, and converting by the
+    declared cardinality is silently wrong in both directions: list("a100")
+    splits a partition name into four characters, and wrapping a stored list
+    for a single-select page nests a list where a scalar belongs. Normalising
+    by the value's actual type is what makes a page switch safe.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
 def selected(key, cardinality):
     """The current selection for one widget, always as a list.
 
-    Single-select stores a scalar and multiselect stores a list; the cascading
-    lookups take a tuple either way, so the shapes are normalised here rather
-    than at every call site.
+    Empty when the spec omits the widget: a value may still be sitting in
+    session state from a page that did include it, and feeding that into a
+    cascading lookup would filter by a dimension this page does not show.
     """
-    value = st.session_state.get(key)
-    if value is None:
+    if cardinality is None:
         return []
-    if cardinality == "single":
-        return [value]
-    return list(value)
+    return _as_list(st.session_state.get(key))
 
 
 def prune(spec, options):
@@ -75,6 +90,11 @@ def prune(spec, options):
     A widget with no option list this run (a DB read failed, or the spec does
     not include it) is left alone: wiping a selection because the database was
     briefly unreachable would lose work the reader can still use.
+
+    Pruning also converts between the two stored shapes: the same key is
+    written as a list by a multi-select page and a scalar by a single-select
+    page, so a selection carried over from the other kind of page has to
+    arrive here in the shape this page expects before its widget is built.
     """
     for name, cardinality in (
         ("partition", spec.partition),
@@ -85,14 +105,11 @@ def prune(spec, options):
             continue
         key = KEYS[name]
         valid = options[name]
-        current = st.session_state.get(key)
+        kept = [v for v in _as_list(st.session_state.get(key)) if v in valid]
         if cardinality == "single":
-            if current is not None and current not in valid:
-                st.session_state[key] = None
-        elif current:
-            kept = [v for v in current if v in valid]
-            if kept != list(current):
-                st.session_state[key] = kept
+            st.session_state[key] = kept[0] if kept else None
+        else:
+            st.session_state[key] = kept
 
 
 def is_ready(spec):
@@ -122,9 +139,10 @@ def get_selection(spec):
 def _value(key, cardinality):
     if cardinality is None:
         return None
+    values = _as_list(st.session_state.get(key))
     if cardinality == "single":
-        return st.session_state.get(key)
-    return tuple(st.session_state.get(key) or ())
+        return values[0] if values else None
+    return tuple(values)
 
 
 def _options(spec):
