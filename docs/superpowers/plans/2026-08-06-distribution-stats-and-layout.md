@@ -1518,7 +1518,7 @@ In `tests/test_charts.py`, delete `_sample_df` and the three `build_histogram` t
 - [ ] **Step 6: Run the whole suite**
 
 Run: `make check test`
-Expected: PASS. `tests/test_charts.py` now reports 21 passed; `tests/test_distributions_app.py` reports 7 passed.
+Expected: PASS. `tests/test_charts.py` now reports 21 passed; `tests/test_distributions_app.py` reports 8 passed (4 surviving tests plus the 4 appended in Step 1).
 
 - [ ] **Step 7: Commit**
 
