@@ -19,7 +19,8 @@ def render():
     (they're needed to draw the widgets at all), so a DB read failure here is
     handled locally: show a friendly error and fall back to empty option lists
     rather than letting a raw traceback replace the whole page and leave the
-    user with no way to retry.
+    user with no way to retry. The error renders inline above the bar -- there
+    is no sidebar that could survive independently of the page body.
     """
     try:
         all_partitions = db.get_all_partitions()
@@ -32,16 +33,25 @@ def render():
     else:
         read_failed = False
 
-    with st.sidebar:
-        if read_failed:
-            st.error("Couldn't read results.db, retry in a moment.")
+    if read_failed:
+        st.error("Couldn't read results.db, retry in a moment.")
 
+    # One horizontal row under the page tabs, in the order the reader scans:
+    # what machine, what benchmark, what time span, then the action.
+    # vertical_alignment="bottom" is what puts the button on the same baseline
+    # as the inputs -- without it the button floats level with their labels.
+    partition_col, benchmark_col, from_col, to_col, refresh_col = st.columns(
+        [2, 2, 1.4, 1.4, 1], vertical_alignment="bottom"
+    )
+    with partition_col:
         st.multiselect("Partition", all_partitions, key=PARTITION_KEY)
+    with benchmark_col:
         st.multiselect("Benchmark", all_benchmarks, key=BENCHMARK_KEY)
-
+    with from_col:
         st.date_input("From", value=None, key=DATE_FROM_KEY)
+    with to_col:
         st.date_input("To", value=None, key=DATE_TO_KEY)
-
+    with refresh_col:
         if st.button("Refresh", key="filter_refresh"):
             st.cache_data.clear()
 

@@ -1,10 +1,10 @@
 """AppTest-based regression test for Fix 2: filters.render() reads the DB
 (partition list, benchmark list) before views/distributions.py's own
 try/except duckdb.Error even runs, so a DB read failure there used to show a
-raw traceback with no sidebar at all -- the user couldn't even change
+raw traceback with no filter widgets at all -- the user couldn't even change
 filters to recover. This exercises the real page script end to end (via
 Streamlit's ScriptRunner, no browser) to prove the degraded state renders
-a friendly error and a still-usable (if empty) sidebar instead.
+a friendly error and a still-usable (if empty) filter bar instead.
 """
 import pytest
 import streamlit as st
@@ -40,3 +40,23 @@ def test_sidebar_shows_friendly_error_when_db_missing(monkeypatch, tmp_path):
     assert "Select Partition and Benchmark to see data." in [
         i.value for i in at.info
     ]
+
+
+def test_filter_widgets_are_not_in_the_sidebar():
+    """The filters live in a horizontal bar at the top of the page now, so
+    nothing may be rendered into the sidebar -- an empty sidebar is the proof
+    the move actually happened rather than being duplicated.
+
+    at.sidebar returns empty element lists (rather than raising) once the app
+    has run, so this reads as 0 and not as an error.
+    """
+    at = AppTest.from_file("../views/distributions.py")
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert len(at.sidebar.multiselect) == 0
+    assert len(at.sidebar.date_input) == 0
+    assert len(at.sidebar.button) == 0
+    # …and they do exist on the page itself.
+    assert len(at.multiselect) == 2
+    assert len(at.date_input) == 2
