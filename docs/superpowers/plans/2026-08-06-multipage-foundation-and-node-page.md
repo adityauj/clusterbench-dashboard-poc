@@ -696,7 +696,7 @@ NO_CAP = (
 
 # The Powercap page's slice. cpu_power_cap is only ever NULL or 0, so
 # gpu_power_cap is the only cap that ever varies.
-CAPPED = "gpu_power_cap > 0"
+CAPPED = "(cpu_power_cap > 0 OR gpu_power_cap > 0)"
 
 CAP_PREDICATES = {"no_cap": NO_CAP, "capped": CAPPED}
 

@@ -108,7 +108,7 @@ it:
 ```python
 NO_CAP = ("((cpu_power_cap IS NULL AND gpu_power_cap IS NULL) "
           "OR (cpu_power_cap = 0 AND gpu_power_cap = 0))")
-CAPPED = "gpu_power_cap > 0"
+CAPPED = "(cpu_power_cap > 0 OR gpu_power_cap > 0)"
 ```
 
 Both constants live in `db.py` and nowhere else. No page writes its own cap SQL.
@@ -126,6 +126,14 @@ Consequences, all intended:
   This is a deliberate correction, not a regression.
 - `gpu_power_cap = 0` is available to the Powercap page as its "no cap"
   reference column, but is not part of `CAPPED` itself.
+
+`CAPPED` tests both columns rather than `gpu_power_cap` alone (corrected
+2026-08-07, during implementation). Only `gpu_power_cap` has ever varied, but a
+predicate resting on that would drop a row capped on the CPU alone out of *both*
+slices, making it invisible on every page with nothing to indicate it exists —
+precisely the dependence on observed values the growth principle above forbids.
+Written as a disjunction, the two modes partition the table exactly. Verified on
+2026-08-07: zero rows fall outside both slices, zero rows fall inside both.
 
 ### Rows with `epoch_timestamp = 0` are unaffected
 
@@ -484,6 +492,12 @@ suite a row from the newly-included zero-cap era.
 - The no-cap predicate admits NULL-era rows and `(0, 0)` rows, and rejects
   `gpu_power_cap > 0`.
 - `cap_mode="capped"` does the inverse and admits `gpu_power_cap = 700`.
+- A row where the two cap columns disagree (`cpu_power_cap = 200`,
+  `gpu_power_cap = 0`) lands in `capped` and not in `no_cap`. This is the only
+  fixture row where they disagree, and so the only thing pinning the
+  `cpu_power_cap` half of `NO_CAP`: without it, `NO_CAP` could be rewritten to
+  read `gpu_power_cap` alone and the whole suite would still pass. Confirmed by
+  mutation on 2026-08-07 — the rewrite makes exactly this test fail.
 - `get_benchmarks` returns only benchmarks present in the given partitions.
 - `get_nodes` returns only nodes present in the given partitions and benchmarks.
 - `get_rows` filters by `nodes` and by `power_caps` when given.
