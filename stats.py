@@ -17,8 +17,10 @@ def metric_stats(values):
     tallest bar when that bar is the spike at zero.
 
     Returns a dict with keys median, lo, hi, fluct_pct, zero_count and total.
-    median/lo/hi/fluct_pct are None when no usable non-zero value exists;
-    zero_count and total always describe the full input.
+    median/lo/hi/fluct_pct are None when no usable non-zero value exists.
+    total counts every input value; zero_count counts the zeros among those
+    that are not NaN, so the two differ by the NaN count if a caller ever
+    passes NaN (the current data never does -- a missing reading is 0.0).
     """
     array = np.asarray(values, dtype="float64")
     total = int(array.size)

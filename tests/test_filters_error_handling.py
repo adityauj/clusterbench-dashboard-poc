@@ -19,7 +19,7 @@ def _clear_caches():
     yield
 
 
-def test_sidebar_shows_friendly_error_when_db_missing(monkeypatch, tmp_path):
+def test_shows_friendly_error_when_db_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "RESULTS_DB_PATH", str(tmp_path / "does-not-exist.db"))
 
     at = AppTest.from_file("../views/distributions.py")
@@ -57,6 +57,9 @@ def test_filter_widgets_are_not_in_the_sidebar():
     assert len(at.sidebar.multiselect) == 0
     assert len(at.sidebar.date_input) == 0
     assert len(at.sidebar.button) == 0
-    # …and they do exist on the page itself.
+    # …and they do exist on the page itself, Refresh included -- otherwise a
+    # bug that dropped the button entirely would still satisfy the assertions
+    # above.
     assert len(at.multiselect) == 2
     assert len(at.date_input) == 2
+    assert len(at.button) == 1
