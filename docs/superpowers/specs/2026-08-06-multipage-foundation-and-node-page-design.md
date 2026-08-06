@@ -25,9 +25,33 @@ Interconnect. One Timeline decision is made here anyway — see
 [Timeline's Benchmark filter is single-select](#timelines-benchmark-filter-is-single-select) —
 because the Node page's inbound handoff depends on it.
 
+## Principle — the dataset grows
+
+This is a live dashboard, not a one-off report. `results.db` gains rows over
+time and gains nodes, partitions, benchmarks and power-cap levels over space.
+The power-cap sweep in particular is expected to grow well past its current two
+partitions and two benchmarks.
+
+Two rules follow, and they bind every spec in this series:
+
+- **Nothing in the design may depend on a row count, a node count, or a set of
+  observed values.** Cap levels, partitions, benchmarks, nodes and metric ranges
+  are read from the database at query time — `get_power_caps` rather than a
+  literal `[200, 300, 400, 500, 600, 700]`, cascading option lookups rather than
+  a hardcoded map of valid pairs, adaptive binning rather than a bin count
+  chosen for today's sample sizes.
+- **No test asserts an absolute count against the real `results.db`.** Tests
+  assert structure (five charts render, the caption ends in `rows`, the option
+  list is a subset of the partition's nodes) or assert exact counts only against
+  the synthetic fixture database, whose contents the test controls.
+
+Every count and every table in this document is **evidence gathered on
+2026-08-06**, quoted to justify a decision. None of it is a contract, and none
+of it may be read back as an invariant.
+
 ## Change 1 — The no-cap predicate is redefined
 
-### What the data says
+### What the data said on 2026-08-06
 
 `results.db` holds 89,117 rows. The two cap columns are never mixed:
 
@@ -91,23 +115,26 @@ Both constants live in `db.py` and nowhere else. No page writes its own cap SQL.
 
 Consequences, all intended:
 
-- The no-cap slice grows from 44,904 to **75,389 rows**.
+- The no-cap slice takes in the whole zero-cap era, which is where all new data
+  lands. Under the old predicate the dashboard would have shown progressively
+  less of the database as time passed.
 - The Partition dropdown gains **`cpu`**, which has no NULL-era rows at all and
   has therefore been invisible since the dashboard was built.
-- Benchmarks gain **OSU**, which exists *only* at `(0, 0)` — all 2,061 rows.
-  Without this change the Interconnect page would have nothing to plot.
-- The latest date any page can show moves from 2026-01-16 to **2026-08-05**.
-- **Existing Histograms charts will shift** when the extra 30,485 rows arrive.
+- Benchmarks gain **OSU**, which exists *only* at `(0, 0)`. Without this change
+  the Interconnect page would have nothing to plot.
+- **Existing Histograms charts will shift** once the zero-cap era is included.
   This is a deliberate correction, not a regression.
-- `CAPPED` selects 13,728 rows. `gpu_power_cap = 0` is available to the Powercap
-  page as the "no cap" reference column, but is not part of `CAPPED` itself.
+- `gpu_power_cap = 0` is available to the Powercap page as its "no cap"
+  reference column, but is not part of `CAPPED` itself.
 
 ### Rows with `epoch_timestamp = 0` are unaffected
 
-All 2,208 of them carry `gpu_power_cap` between 200 and 700, so the new no-cap
-predicate still excludes them. They coincide exactly with the 2,208 rows where
-`uptime_seconds = 0`. Only the Powercap page will ever see them, and the existing
-rule applies there: include when no date bound is set, exclude once one is.
+Every such row observed so far carries a non-zero `gpu_power_cap`, so the new
+no-cap predicate still excludes them, and they coincide exactly with the rows
+where `uptime_seconds = 0`. That coincidence is an observation, not a guarantee,
+so the rule is enforced rather than assumed: `get_rows` keeps the existing
+behaviour of including `epoch_timestamp = 0` when no date bound is set and
+excluding it once one is, in **both** cap modes.
 
 ## Change 2 — One query function replaces `get_filtered_rows`
 
@@ -147,12 +174,15 @@ db.get_power_caps(cap_mode, partitions, benchmarks)
 Each returns only values that actually occur under the given selection. Two
 reasons this is not optional:
 
-- Only 24 of the 40 possible (partition, benchmark) pairs exist. Picking `cpu`
-  should narrow Benchmark to HPL / OSU / STREAM rather than offering five and
-  producing "No data for this selection" for two of them.
-- Without cascading, the Node page's Node box lists all 1,626 nodes. Cascaded,
-  the worst case is `multinode` at 991 and every partition below `cpu` (305) is
-  at most 96.
+- Most (partition, benchmark) combinations do not exist — on 2026-08-06, 24 of a
+  possible 40. Picking `cpu` should narrow Benchmark to what `cpu` actually ran
+  rather than offering every benchmark and producing "No data for this
+  selection" for most of them. Which pairs are valid is read from the database,
+  never enumerated in code, because new pairs appear as the cluster is
+  re-benchmarked.
+- Without cascading, the Node page's Node box lists every node in the database
+  (1,626 on 2026-08-06, and rising). Cascaded, it lists only the nodes that ran
+  the selected benchmark in the selected partition.
 
 This is a behaviour change to the Histograms page: its Benchmark list will
 shrink as partitions are chosen.
@@ -298,10 +328,14 @@ That is correct: `node_name` holds two comma-separated nodes on every one of the
 
 A search text input sits beside the Node selectbox. Options are the cascaded
 node list filtered by case-insensitive substring, truncated to **50**, captioned
-`showing 50 of 991 — type to narrow` when truncation occurs. Streamlit's
-selectbox already filters as you type; the cap governs how much is rendered up
-front. It only bites on two partitions — `multinode` (991 nodes) and `cpu`
-(305); every other partition has at most 96.
+`showing 50 of N — type to narrow` when truncation occurs, where N is whatever
+the cascaded list currently holds. Streamlit's selectbox already filters as you
+type; the cap governs how much is rendered up front.
+
+The cap is not sized to today's largest partition (`multinode`, 991 nodes on
+2026-08-06). It exists so the widget stays usable as the node count grows —
+which is why the caption reports the true total rather than hiding the
+truncation.
 
 ### GPU rows
 
@@ -359,10 +393,19 @@ The fixed 50 bins do not survive a single node's sample count:
 
 Ten values across 50 bins is ten count-1 bars — a picket fence, not a
 distribution. So `charts.build_distribution` computes
-`bins = min(50, max(5, ceil(sqrt(n))))`. Fifty bins are kept whenever the data
-supports them, which is the case on every Histograms-page selection, so that
-page is unaffected in practice. The Node page captions the sample count so a
-five-bin chart explains itself.
+`bins = min(50, max(5, ceil(sqrt(n))))`, and the Node page captions the sample
+count so a five-bin chart explains itself.
+
+This rule applies to **every** caller, not just the Node page. That is a visible
+change to the Histograms page: 50 bins now require n ≥ 2,500, and a narrow
+selection there sits well below that — a single small partition and benchmark
+was 287 rows on 2026-08-06, giving 17 bins instead of 50. The alternative,
+adaptive binning on the Node page and fixed 50 elsewhere, was rejected: the
+picket-fence problem is a property of the sample size, not of which page is
+asking, and two binning rules would make the Node page's histogram stop matching
+the Histograms page it is supposed to mirror. Wide selections are unaffected,
+and the widened no-cap slice pushes more selections above the threshold than
+before.
 
 ### Empty states
 
@@ -395,7 +438,11 @@ statistics stay honest even where the line does not.
 
 For the later Correlation spec, the same rule resolves as: scatter **points** are
 a chart, so zeros plot; the **r value** and the **heatmap** are statistics, so
-both are computed over rows where *both* metrics are non-zero. Recorded here so
+both are computed over rows where *both* metrics are non-zero.
+
+Where a metric is entirely zero across the selection there is no correlation to
+compute, and the answer is neither a blank cell nor an empty plot: the heatmap
+cell and the corresponding scatter panel both read **"No data"**. Decided here so
 that spec does not have to re-decide it.
 
 ## Architecture delta
@@ -472,17 +519,26 @@ suite a row from the newly-included zero-cap era.
 
 `test_histograms_app.py` — renamed from `test_distributions_app.py`
 
-- Row-count assertions updated for the widened no-cap slice.
-- A cascading assertion: choosing `cpu` offers three benchmarks, not five.
+- Existing assertions carry over unchanged. They are already structural
+  (`len(plotly_chart) == 5`, the caption ends in `rows`) rather than
+  count-based, so the widened no-cap slice does not disturb them.
+- One new cascading assertion, written relationally: the Benchmark options
+  offered for a chosen partition are a subset of all benchmarks, and every one
+  of them returns rows. No literal list of benchmark names — that set changes as
+  the cluster is re-benchmarked.
 
 `make check` and `make smoke` are unchanged in shape; `check` covers the new
 source files via the `SOURCES` update.
 
 ## Out of scope
 
-- The Correlation, Timeline, Powercap and Interconnect pages.
+Everything in this list is explicitly **not** being built or changed:
+
+- The Correlation, Timeline, Powercap and Interconnect pages — each has its own
+  spec.
 - Any change to `stats.py` or to the fluctuation formula.
-- Reintroducing `scheduler.db`.
+- `scheduler.db` stays unused. No page in this spec joins it, and the earlier
+  decision to leave it alone stands.
 - Making the cap predicate user-toggleable in the UI. It is a `cap_mode`
   argument, chosen by the page, not by the reader.
 
@@ -490,24 +546,34 @@ source files via the `SOURCES` update.
 
 Findings from this round that those specs must not rediscover:
 
-- **Interconnect is sparse.** Splitting OSU's `node_name` pairs into x and y
-  axes gives, per partition: `multinode` 925 × 932 with 1,060 filled cells
-  (0.12%), `cpu` 246 × 254 with 290 (0.46%), `h100` 70 × 72 with 90 (1.8%),
-  `spr2tb` 4 × 4 with 5 (31%). A raw heatmap of `multinode` is a near-empty
-  canvas. The pair split itself is safe — `node_name` is exactly two
-  comma-separated tokens on all 2,061 OSU rows. Most pairs are measured once;
-  the maximum repeat count is five.
-- **Correlation has constant columns.** Per (partition, benchmark),
-  `total_power_mem_w` is 100% zero on every GPU partition, `temperature_c` is
-  100% zero on a100/a40/h100/preempt for HPL and STREAM, and `total_power_w` is
-  100% zero on h100/preempt for HPL and STREAM. A constant column has no
-  variance, so its correlation is undefined and its row and column of the
-  heatmap go blank. The spec needs a rule for those cells.
-- **Min-max normalisation does not change the correlation heatmap.** Pearson's
-  *r* is invariant under linear rescaling, so `corr(x, y) == corr(norm(x),
-  norm(y))` exactly. Normalising is still worth doing to put scatter axes on a
-  shared scale; it just must not be described as affecting the coefficients.
-- **The Powercap sweep is small.** `gpu_power_cap > 0` is 13,728 rows: `h100`
-  and `preempt` only, `GPU_DGEMM` and `GPU_STREAM` only, four nodes per
-  partition, 572 rows per cap value. Caps 500/600/700 measure the same as
-  uncapped because the part does not draw that much; only 200/300/400 throttle.
+- **Interconnect is sparse, and gets sparser as nodes are added.** Splitting
+  OSU's `node_name` pairs into x and y axes gave, on 2026-08-06: `multinode`
+  925 × 932 with 0.12% of cells filled, `cpu` 246 × 254 with 0.46%, `h100`
+  70 × 72 with 1.8%, `spr2tb` 4 × 4 with 31%. Grid area grows with the square of
+  the node count while measured pairs grow roughly linearly, so this gets worse
+  over time, not better — the spec needs a strategy (aggregation, or an
+  axis restricted to nodes with measurements) rather than a raw grid. The pair
+  split itself is safe: `node_name` was exactly two comma-separated tokens on
+  every OSU row observed. Most pairs are measured once, a few up to five times,
+  so the cell value needs an aggregation rule.
+- **Correlation has constant columns.** Whole (partition, benchmark)
+  combinations read all-zero on a metric — on 2026-08-06, `total_power_mem_w` on
+  every GPU partition, `temperature_c` on a100/a40/h100/preempt for HPL and
+  STREAM, `total_power_w` on h100/preempt for HPL and STREAM. A constant column
+  has no variance and no defined correlation, so those cells and their scatter
+  panels read **"No data"** (decided above). Which combinations are affected
+  must be detected from the data on each run, never listed in code.
+- **Normalising every metric to 0–1 is a deliberate requirement**, and it is
+  what puts the scatter panels on a shared, comparable scale. Worth knowing
+  while implementing: Pearson's *r* is invariant under linear rescaling, so
+  `corr(x, y) == corr(norm(x), norm(y))` exactly — the normalisation changes the
+  axes, not the coefficients. That is a note about what to expect, not an
+  argument against doing it.
+- **The Powercap page must derive its cap levels from the database.** On
+  2026-08-06 the sweep covers `h100` and `preempt`, `GPU_DGEMM` and
+  `GPU_STREAM`, at caps 200–700, and the sweep is expected to widen. So the
+  violin x-axis is built from `get_power_caps(...)`, never from a literal cap
+  list, and the page must not assume the sweep is confined to GPU benchmarks or
+  to two partitions. One observation worth carrying: caps at or above what the
+  part actually draws measure the same as uncapped, so a flat region at the top
+  of the sweep is expected physics, not a data fault.
