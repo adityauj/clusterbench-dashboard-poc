@@ -195,6 +195,7 @@ The largest task, and deliberately one task: `get_filtered_rows` and `get_all_pa
 - Modify: `tests/test_db.py` (whole file)
 - Modify: `views/distributions.py:36` (call `get_rows`)
 - Modify: `filters.py:26-27` (call the new lookups)
+- Modify: `tests/test_distributions_app.py:54-63` (reroute the zero-row test; see Step 6)
 
 **Interfaces:**
 - Consumes: nothing.
@@ -898,7 +899,28 @@ In `views/distributions.py`, line 36 becomes:
 
 Run: `make test`
 
-Expected: PASS. `tests/test_distributions_app.py` runs against the real `results.db`; its assertions are structural (`len(plotly_chart) == 5`, the caption ends in `rows`), so the widened uncapped slice does not disturb them.
+Expected: PASS, **except** `test_zero_row_selection_shows_no_data_message`, which cascading breaks. That test reached the no-data state by picking `a100` and then `GPU_SGEMM`, a benchmark only `a40` runs. Cascading removes `GPU_SGEMM` from `a100`'s options, so `.select()` becomes a silent no-op, the Benchmark filter stays empty and the page shows the gate message instead.
+
+Its purpose still holds — the page must say "No data for this selection." when a valid selection returns no rows — but its route is gone: cascading guarantees every offered pair has rows. Reroute it through an empty date window, which is the only remaining route:
+
+```python
+def test_zero_row_selection_shows_no_data_message():
+    at = _run_app()
+    _select_filters(at)
+    # Cascading means an offered partition+benchmark pair always has rows, so
+    # picking a benchmark the partition never ran is no longer possible. A date
+    # window predating the dataset is the remaining route to zero rows, and it
+    # stays empty as the database grows forward.
+    at.date_input(key="filter_date_from").set_value(datetime.date(2020, 1, 1))
+    at.run(timeout=30)
+    at.date_input(key="filter_date_to").set_value(datetime.date(2020, 12, 31))
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert [i.value for i in at.info] == ["No data for this selection."]
+```
+
+Then re-run `make test`: every test PASS. The other assertions in that file are structural (`len(plotly_chart) == 5`, the caption ends in `rows`), so the widened uncapped slice does not disturb them.
 
 - [ ] **Step 7: Look at the app once, by hand**
 
