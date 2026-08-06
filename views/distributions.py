@@ -6,15 +6,8 @@ import streamlit as st
 import charts
 import db
 import filters
+import metrics
 import stats
-
-METRICS = [
-    ("Benchmark Score", "benchmark_score"),
-    ("Power Draw", "total_power_w"),
-    ("Memory Power Draw", "total_power_mem_w"),
-    ("Average Frequency", "avg_freq_mhz"),
-    ("Temperature", "temperature_c"),
-]
 
 # A group is one (partition, benchmark) pair. There is no "Color by" control:
 # the selection already says what to compare.
@@ -58,7 +51,7 @@ else:
                     )
 
                 columns = st.columns(2)
-                for i, (label, metric_column) in enumerate(METRICS):
+                for i, (label, metric_column) in enumerate(metrics.METRICS):
                     with columns[i % 2]:
                         fig = charts.build_distribution(
                             df, metric_column, label, GROUP_COLUMN
