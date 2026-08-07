@@ -99,7 +99,8 @@ db.py                   SQL; the two cap predicates, one short-lived connection
 filters.py              the horizontal filter row, built from a per-page Spec;
                         owns its st.session_state keys
 metrics.py              the (label, column) metric list every page shares; pure data
-stats.py                median, range, fluctuation %; pure — no Streamlit, Plotly or DB
+stats.py                median, range, fluctuation %, and the caption disclosing
+                        missing readings; pure — no Streamlit, Plotly or DB
 charts.py               Plotly figures; numpy binning, viridis, median lines, annotations
 views/
   histograms.py         distributions across a selection
@@ -122,7 +123,7 @@ Each file has one job, and the layering is one-directional: `views` → `charts`
 
 Two deliberate constraints:
 
-- **All zero filtering lives in `stats.py`** and nowhere else, so the provisional zero policy can change in one file without touching chart or query code.
+- **All zero filtering lives in `stats.py`** and nowhere else, so the provisional zero policy can change in one file without touching chart or query code. That includes the sentence disclosing it: `stats.zero_note(summary)` returns the caption or `None`, and each page renders it rather than holding its own copy of the wording.
 - **`charts.py` bins with numpy rather than using `px.histogram`**, because Plotly Express gives a histogram trace one colour per group, not one colour per bar — and per-bar colour is the whole point of the density reading.
 
 `db.py` connections are opened and closed per call rather than shared. A single cached connection is not safe for concurrent use: interleaved calls corrupt each other's in-flight result, and `fetchdf()` can return `None` for the losing thread of a race, which `st.cache_data` then caches under otherwise-correct arguments for the full TTL.
@@ -130,7 +131,7 @@ Two deliberate constraints:
 ## Tests
 
 ```bash
-make test        # 167 tests
+make test        # 170 tests
 make check       # byte-compile every source file
 make all         # check, then test
 make smoke       # boot the server and verify a browser-style (gzip) request

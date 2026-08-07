@@ -64,3 +64,24 @@ def _undefined(zero_count, total):
         "zero_count": zero_count,
         "total": total,
     }
+
+
+def zero_note(summary):
+    """The caption disclosing missing readings, or None when there are none.
+
+    The sentence lives here rather than in each page because it is the
+    user-facing half of the zero-reading policy, and this module's whole
+    reason for existing is that the policy changes in one place. Six pages
+    each holding their own copy would mean six edits and six chances to let
+    the wording drift from what the statistics actually did.
+
+    Returns None rather than an empty string so a caller can write
+    `if note:` and render nothing at all -- a caption reading "0 of N rows
+    read 0" is noise on every chart whose sensors all worked.
+    """
+    if not summary["zero_count"]:
+        return None
+    return (
+        f"{summary['zero_count']:,} of {summary['total']:,} rows read 0 — "
+        "shown in the chart, excluded from the statistics."
+    )

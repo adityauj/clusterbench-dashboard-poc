@@ -80,3 +80,21 @@ def test_empty_input_is_undefined_with_zero_counts():
 def test_returns_exactly_the_documented_keys():
     result = stats.metric_stats([1.0, 2.0, 3.0])
     assert set(result) == {"median", "lo", "hi", "fluct_pct", "zero_count", "total"}
+
+
+def test_zero_note_reports_how_many_readings_were_missing():
+    summary = stats.metric_stats([0.0, 0.0, 10.0, 20.0, 30.0])
+    assert stats.zero_note(summary) == (
+        "2 of 5 rows read 0 — shown in the chart, excluded from the statistics."
+    )
+
+
+def test_zero_note_is_none_when_every_reading_is_real():
+    # Nothing to disclose, so the page renders no caption at all rather than
+    # a caption saying zero.
+    assert stats.zero_note(stats.metric_stats([10.0, 20.0])) is None
+
+
+def test_zero_note_groups_thousands():
+    summary = stats.metric_stats([0.0] * 2000 + [1.0] * 3000)
+    assert stats.zero_note(summary).startswith("2,000 of 5,000 rows read 0")

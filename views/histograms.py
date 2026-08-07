@@ -73,10 +73,8 @@ else:
                         # Zeros mean "no reading was reported" and are numerous
                         # on some metrics. They stay in the bars, so the caption
                         # is what stops the median line looking wrong.
-                        summary = stats.metric_stats(df[metric_column].to_numpy())
-                        if summary["zero_count"]:
-                            st.caption(
-                                f"{summary['zero_count']:,} of {summary['total']:,} "
-                                "rows read 0 — shown in the chart, excluded from "
-                                "the statistics."
-                            )
+                        note = stats.zero_note(
+                            stats.metric_stats(df[metric_column].to_numpy())
+                        )
+                        if note:
+                            st.caption(note)

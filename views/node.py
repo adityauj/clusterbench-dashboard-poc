@@ -89,9 +89,6 @@ else:
                         # Zeros mean "no reading was reported". They stay in
                         # the bars, so the caption is what stops the median
                         # line looking wrong.
-                        if summary["zero_count"]:
-                            st.caption(
-                                f"{summary['zero_count']:,} of "
-                                f"{summary['total']:,} rows read 0 — shown in "
-                                "the chart, excluded from the statistics."
-                            )
+                        note = stats.zero_note(summary)
+                        if note:
+                            st.caption(note)
