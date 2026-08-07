@@ -151,13 +151,19 @@ def test_the_median_across_gpus_excludes_dead_sensor_zeros():
 
 
 def test_the_band_excludes_dead_sensor_zeros():
-    # The band is min-to-max of the real readings, so the dead sensor must not
-    # drag its lower edge to the axis.
-    fig = charts.build_timeline(
-        GPU_ROWS, "temperature_c", "Temperature", gpu_median=True
-    )
+    # A single timestamp where one GPU is dead (0.0) and the other reports
+    # normally: the band's lo and hi must both be the real reading, not the
+    # zero. A fixture of its own, distinct from GPU_ROWS (used by the shape
+    # test below), so the two tests do not pin a byte-identical list for two
+    # different reasons.
+    frame = pd.DataFrame({
+        "epoch_timestamp": [100, 100],
+        "gpu_id": ["GPU0", "GPU1"],
+        "temperature_c": [0.0, 42.0],
+    })
+    fig = charts.build_timeline(frame, "temperature_c", "Temperature", gpu_median=True)
     band = next(t for t in fig.data if t.fill == "toself")
-    assert list(band.y) == [50.0, 51.0, 54.0, 54.0, 55.0, 52.0]
+    assert list(band.y) == [42.0, 42.0]
 
 
 def test_the_rolling_median_excludes_dead_sensor_zeros():
@@ -168,7 +174,11 @@ def test_the_rolling_median_excludes_dead_sensor_zeros():
 
 def test_a_timestamp_with_no_reading_at_all_becomes_a_gap():
     # Every GPU silent at one timestamp: no median to draw, so the line breaks
-    # rather than diving to zero and back.
+    # rather than diving to zero and back. The band must break there too --
+    # bridging it (one polygon spanning both timestamps) would draw a spread
+    # for t=200, which was never measured. With only t=100 having a median,
+    # there is exactly one run of one timestamp: a zero-width polygon at
+    # t=100's own x-coordinate.
     frame = pd.DataFrame({
         "epoch_timestamp": [100, 100, 200, 200],
         "gpu_id": ["GPU0", "GPU1", "GPU0", "GPU1"],
@@ -179,6 +189,12 @@ def test_a_timestamp_with_no_reading_at_all_becomes_a_gap():
     )
     mid = next(t for t in fig.data if t.name == "median across GPUs")
     assert list(mid.y) == [51.0, None]
+
+    bands = [t for t in fig.data if t.fill == "toself"]
+    assert len(bands) == 1
+    t100 = mid.x[0]
+    assert list(bands[0].x) == [t100, t100]
+    assert list(bands[0].y) == [50.0, 52.0]
 
 
 def test_per_gpu_traces_still_plot_their_zeros():
@@ -204,6 +220,11 @@ def test_gpu_ids_are_matched_after_normalising_the_column():
 
 
 def test_whitespace_only_gpu_ids_do_not_become_a_trace():
+    # Regression guard, not coverage of the dtype-normalisation fix: this
+    # gpu_id column is already all-whitespace strings, which the pre-fix
+    # `_gpu_ids` (guarding with `if v.strip()`) also excluded correctly -- see
+    # test_gpu_ids_are_matched_after_normalising_the_column for a column that
+    # actually exercises the int-vs-str normalisation.
     frame = pd.DataFrame({
         "epoch_timestamp": [100, 200],
         "gpu_id": ["  ", "  "],
@@ -212,3 +233,51 @@ def test_whitespace_only_gpu_ids_do_not_become_a_trace():
     fig = charts.build_timeline(frame, "temperature_c", "Temperature")
     # No GPU reported, so this is the single-line CPU shape.
     assert fig.layout.showlegend is False
+
+
+def test_the_rolling_median_gaps_where_the_median_line_gaps():
+    # t=200 is all-zero, so the median at that timestamp is None (a gap).
+    # Unmasked, .rolling(min_periods=1) would still produce a value there
+    # (median of the surrounding non-null points, 51.0), plotting a point at
+    # a timestamp where nothing was measured while the median line right
+    # beside it shows a break.
+    frame = pd.DataFrame({
+        "epoch_timestamp": [100, 100, 200, 200, 300, 300],
+        "gpu_id": ["GPU0", "GPU1", "GPU0", "GPU1", "GPU0", "GPU1"],
+        "temperature_c": [50.0, 52.0, 0.0, 0.0, 52.0, 54.0],
+    })
+    fig = charts.build_timeline(
+        frame, "temperature_c", "Temperature", gpu_median=True
+    )
+    mid = next(t for t in fig.data if t.name == "median across GPUs")
+    assert list(mid.y) == [51.0, None, 53.0]
+
+    rolling = next(t for t in fig.data if "rolling median" in (t.name or ""))
+    assert list(rolling.y) == [51.0, None, 52.0]
+
+
+def test_a_blank_gpu_id_row_is_excluded_from_every_aggregate():
+    # A frame that does have real GPU ids (GPU0, GPU1) also carries one row
+    # whose gpu_id is blank -- it doesn't say which GPU it came from, so it
+    # must not reach any drawn trace or any aggregate (the rolling median, the
+    # horizontal median line). An obviously out-of-range value on that row
+    # makes a leak into either unmistakable.
+    frame = pd.DataFrame({
+        "epoch_timestamp": [100, 100, 100, 200, 200],
+        "gpu_id": ["GPU0", "GPU1", "", "GPU0", "GPU1"],
+        "temperature_c": [50.0, 52.0, 9999.0, 51.0, 53.0],
+    })
+    fig = charts.build_timeline(frame, "temperature_c", "Temperature")
+
+    for trace in fig.data:
+        if trace.y is not None:
+            assert 9999.0 not in list(trace.y)
+
+    # Non-blank rows only: t=100 -> median(50, 52) = 51; t=200 -> median(51,
+    # 53) = 52. Rolling median over [51, 52] is [51, 51.5].
+    rolling = next(t for t in fig.data if "rolling median" in (t.name or ""))
+    assert list(rolling.y) == [51.0, 51.5]
+
+    # Horizontal line: median of the four non-blank values (50, 52, 51, 53) is
+    # 51.5, not shifted by the blank row's 9999.0.
+    assert fig.layout.shapes[0].y0 == 51.5

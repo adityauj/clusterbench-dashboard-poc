@@ -202,6 +202,34 @@ def _per_timestamp(frame, metric_column):
     )
 
 
+def _band_runs(times, lo, hi, mid):
+    """(times, lo, hi) sliced into contiguous runs wherever mid is None.
+
+    A fill="toself" trace closes each contiguous run of non-null vertices
+    into its own polygon; feeding it one long series with None gaps does not
+    draw a single band with a hole in it, it draws two open polylines (one
+    per side of the gap), each closed on itself with zero enclosed area --
+    which is how the band used to vanish at a real gap instead of just
+    breaking there. Splitting into one run per timestamp that has a median
+    keeps the band's gaps aligned with the median line's: a gap means "not
+    measured", and bridging it would draw a spread for a timestamp that
+    never had one.
+
+    lo/hi are None at exactly the indices mid is None (see stats.metric_stats
+    and _per_timestamp), so mid alone is enough to decide where a run ends.
+    """
+    runs = []
+    start = 0
+    for i, m in enumerate(mid):
+        if m is None:
+            if i > start:
+                runs.append((times[start:i], lo[start:i], hi[start:i]))
+            start = i + 1
+    if start < len(mid):
+        runs.append((times[start:], lo[start:], hi[start:]))
+    return runs
+
+
 def build_timeline(df, metric_column, label, gpu_median=False):
     """One metric's runs over time for a single node.
 
@@ -212,11 +240,23 @@ def build_timeline(df, metric_column, label, gpu_median=False):
     median, with a shaded min-max band so the spread survives the collapse.
     A CPU benchmark stores an empty gpu_id and draws one line.
 
+    The band is drawn as one closed polygon per contiguous run of timestamps
+    that have a median (see _band_runs) rather than one polygon for the whole
+    series, so a gap in the median line is a gap in the band too instead of
+    erasing it. A run of a single timestamp is a valid, if visually inert,
+    case: its polygon has zero width (out and straight back at the same x)
+    and so draws nothing -- there is no spread to show between one point and
+    itself. All band traces are kept out of the legend (showlegend=False), so
+    a frame with several runs still contributes zero legend entries rather
+    than one per run.
+
     The dashed horizontal line is the node's median for this metric -- the
     same number the paired histogram marks vertically, which is what ties the
     two panels together. The rolling median is drawn over the per-timestamp
     median regardless of mode: sampling is irregular, and slow drift is
-    otherwise invisible against run-to-run noise.
+    otherwise invisible against run-to-run noise. It is masked wherever the
+    per-timestamp median is None, so it gaps in step with the median line
+    instead of bridging a timestamp that was never measured.
 
     Zeros are plotted in the per-GPU traces -- they are the chart, not a
     statistic -- but every aggregate (the per-timestamp median, the min-max
@@ -241,14 +281,17 @@ def build_timeline(df, metric_column, label, gpu_median=False):
 
     fig = go.Figure()
     if gpu_ids and gpu_median:
-        # Out along the minima and back along the maxima: one closed polygon,
-        # which is how a filled band is expressed as a single trace.
-        fig.add_trace(go.Scatter(
-            x=times + times[::-1],
-            y=lo + hi[::-1],
-            fill="toself", fillcolor=BAND_COLOR, line=dict(width=0),
-            name="GPU min–max", hoverinfo="skip", showlegend=False,
-        ))
+        # Out along the minima and back along the maxima within each run: one
+        # closed polygon per run, which is how a filled band with gaps is
+        # expressed without Plotly fabricating a fill across a gap (see
+        # _band_runs).
+        for run_times, run_lo, run_hi in _band_runs(times, lo, hi, mid):
+            fig.add_trace(go.Scatter(
+                x=run_times + run_times[::-1],
+                y=run_lo + run_hi[::-1],
+                fill="toself", fillcolor=BAND_COLOR, line=dict(width=0),
+                name="GPU min–max", hoverinfo="skip", showlegend=False,
+            ))
         fig.add_trace(go.Scatter(
             x=times, y=mid, mode="lines+markers",
             name="median across GPUs", line=dict(color=MEDIAN_LINE_COLOR),
@@ -269,10 +312,16 @@ def build_timeline(df, metric_column, label, gpu_median=False):
             name=label, line=dict(color=MEDIAN_LINE_COLOR), showlegend=False,
         ))
 
-    # A pd.Series turns the None gaps into NaN, which .rolling().median() skips.
+    # A pd.Series turns the None gaps into NaN, which .rolling().median() skips
+    # when computing each window -- that is what lets the window reach across
+    # a gap and keep going. But the result at the gap's own timestamp is then
+    # a value computed from neighbouring points, not a measurement, so it is
+    # masked back to None afterwards: the rolling trace should gap exactly
+    # where the median line gaps, not plot a point where nothing was measured.
     rolling = pd.Series(mid, index=times).rolling(ROLLING_WINDOW, min_periods=1).median()
+    rolling_y = [None if m is None else r for m, r in zip(mid, rolling)]
     fig.add_trace(go.Scatter(
-        x=list(rolling.index), y=list(rolling), mode="lines",
+        x=times, y=rolling_y, mode="lines",
         name=f"rolling median ({ROLLING_WINDOW})",
         line=dict(dash="dot", color=ROLLING_LINE_COLOR),
     ))
@@ -306,4 +355,4 @@ def _gpu_ids(frame):
     aggregate build_timeline computes, because a reading that can't be placed
     on a GPU can't be placed on a per-GPU statistic either.
     """
-    return sorted(v for v in frame["_gpu"].unique() if v.strip())
+    return sorted(v for v in frame["_gpu"].unique() if v)
