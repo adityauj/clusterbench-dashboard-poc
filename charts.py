@@ -1,6 +1,7 @@
 import math
 
 import numpy as np
+import pandas as pd
 import plotly.colors
 import plotly.graph_objects as go
 
@@ -11,6 +12,9 @@ MIN_BIN_COUNT = 5
 MAX_STATS_BLOCK_GROUPS = 6
 COLORSCALE = "Viridis"
 MEDIAN_LINE_COLOR = "#444444"
+ROLLING_WINDOW = 5
+ROLLING_LINE_COLOR = "#21918c"          # viridis mid-teal
+BAND_COLOR = "rgba(68, 1, 84, 0.15)"    # viridis dark, translucent
 
 
 def bin_count(n):
@@ -166,3 +170,99 @@ def _group_stats_text(summary):
     if summary["median"] is None:
         return "N/A"
     return f"med {summary['median']:,.1f}   ±{summary['fluct_pct']:.1f}%"
+
+
+def build_timeline(df, metric_column, label, gpu_median=False):
+    """One metric's runs over time for a single node.
+
+    GPU benchmarks store one row per GPU, so a node emits several rows at one
+    timestamp, and those rows genuinely differ -- a single degrading GPU is
+    visible in the data. With gpu_median off every GPU gets its own
+    viridis-sampled trace; with it on they collapse to the per-timestamp
+    median, with a shaded min-max band so the spread survives the collapse.
+    A CPU benchmark stores an empty gpu_id and draws one line.
+
+    The dashed horizontal line is the node's median for this metric -- the
+    same number the paired histogram marks vertically, which is what ties the
+    two panels together. The rolling median is drawn over the per-timestamp
+    median regardless of mode: sampling is irregular, and slow drift is
+    otherwise invisible against run-to-run noise.
+
+    Zeros are plotted, because they are real rows, but never reach either
+    median; see stats.metric_stats.
+    """
+    frame = df.assign(
+        _t=pd.to_datetime(df["epoch_timestamp"], unit="s", utc=True)
+    ).sort_values("_t")
+    gpu_ids = _gpu_ids(frame)
+
+    fig = go.Figure()
+    if gpu_ids and gpu_median:
+        grouped = frame.groupby("_t")[metric_column]
+        lo, mid, hi = grouped.min(), grouped.median(), grouped.max()
+        times = list(mid.index)
+        # Out along the minima and back along the maxima: one closed polygon,
+        # which is how a filled band is expressed as a single trace.
+        fig.add_trace(go.Scatter(
+            x=times + times[::-1],
+            y=list(lo) + list(hi)[::-1],
+            fill="toself", fillcolor=BAND_COLOR, line=dict(width=0),
+            name="GPU min–max", hoverinfo="skip", showlegend=False,
+        ))
+        fig.add_trace(go.Scatter(
+            x=times, y=list(mid), mode="lines+markers",
+            name="median across GPUs", line=dict(color=MEDIAN_LINE_COLOR),
+        ))
+    elif gpu_ids:
+        colors = plotly.colors.sample_colorscale(
+            COLORSCALE, list(np.linspace(0, 1, len(gpu_ids)))
+        )
+        for gpu, color in zip(gpu_ids, colors):
+            part = frame[frame["gpu_id"] == gpu]
+            fig.add_trace(go.Scatter(
+                x=part["_t"], y=part[metric_column], mode="lines+markers",
+                name=gpu, line=dict(color=color),
+            ))
+    else:
+        fig.add_trace(go.Scatter(
+            x=frame["_t"], y=frame[metric_column], mode="lines+markers",
+            name=label, line=dict(color=MEDIAN_LINE_COLOR), showlegend=False,
+        ))
+
+    per_timestamp = frame.groupby("_t")[metric_column].median()
+    rolling = per_timestamp.rolling(ROLLING_WINDOW, min_periods=1).median()
+    fig.add_trace(go.Scatter(
+        x=list(rolling.index), y=list(rolling), mode="lines",
+        name=f"rolling median ({ROLLING_WINDOW})",
+        line=dict(dash="dot", color=ROLLING_LINE_COLOR),
+    ))
+
+    summary = stats.metric_stats(frame[metric_column].to_numpy(dtype="float64"))
+    if summary["median"] is not None:
+        fig.add_hline(
+            y=summary["median"],
+            line=dict(dash="dash", color=MEDIAN_LINE_COLOR),
+            annotation_text=f"median = {summary['median']:,.1f}",
+            annotation_position="top left",
+        )
+
+    fig.update_layout(
+        title=label,
+        xaxis_title="Time (UTC)",
+        yaxis_title=label,
+        template="plotly_white",
+        showlegend=bool(gpu_ids),
+    )
+    return fig
+
+
+def _gpu_ids(frame):
+    """Sorted distinct GPU ids, or [] for a benchmark that reports no GPUs.
+
+    CPU benchmarks store an empty string, not NULL, so the emptiness test is
+    on the string rather than on isna().
+    """
+    if "gpu_id" not in frame.columns:
+        return []
+    values = frame["gpu_id"].dropna().astype(str)
+    return sorted(v for v in values.unique() if v.strip())
