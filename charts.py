@@ -172,6 +172,36 @@ def _group_stats_text(summary):
     return f"med {summary['median']:,.1f}   ±{summary['fluct_pct']:.1f}%"
 
 
+def _per_timestamp(frame, metric_column):
+    """Per-timestamp lo/median/hi over the readings that are real.
+
+    A zero means "no reading was reported", and these three are statistics, so
+    they exclude zeros exactly as stats.metric_stats does everywhere else --
+    otherwise one dead GPU halves the median across GPUs while the horizontal
+    line beside it, which does exclude zeros, says something different. A
+    timestamp where every GPU reported nothing has no median, and becomes a gap
+    in the line rather than a dive to the axis. The per-GPU traces still plot
+    their zeros: those are the chart, not a statistic.
+
+    Returns (times, lo, mid, hi) as plain lists, with None wherever a timestamp
+    has no usable reading.
+    """
+    # A plain loop, not groupby(...).apply(...): apply() on a SeriesGroupBy
+    # unstacks a dict return value into a MultiIndexed Series of its fields
+    # on this pandas version, rather than keeping one dict per group.
+    groups = list(frame.groupby("_t")[metric_column])
+    times = [t for t, _ in groups]
+    summaries = [
+        stats.metric_stats(series.to_numpy(dtype="float64")) for _, series in groups
+    ]
+    return (
+        times,
+        [s["lo"] for s in summaries],
+        [s["median"] for s in summaries],
+        [s["hi"] for s in summaries],
+    )
+
+
 def build_timeline(df, metric_column, label, gpu_median=False):
     """One metric's runs over time for a single node.
 
@@ -188,29 +218,39 @@ def build_timeline(df, metric_column, label, gpu_median=False):
     median regardless of mode: sampling is irregular, and slow drift is
     otherwise invisible against run-to-run noise.
 
-    Zeros are plotted, because they are real rows, but never reach either
-    median; see stats.metric_stats.
+    Zeros are plotted in the per-GPU traces -- they are the chart, not a
+    statistic -- but every aggregate (the per-timestamp median, the min-max
+    band, the rolling median and the horizontal median line) excludes them;
+    see stats.metric_stats and _per_timestamp.
     """
+    raw_gpu = df["gpu_id"] if "gpu_id" in df.columns else pd.Series("", index=df.index)
     frame = df.assign(
-        _t=pd.to_datetime(df["epoch_timestamp"], unit="s", utc=True)
+        _t=pd.to_datetime(df["epoch_timestamp"], unit="s", utc=True),
+        _gpu=raw_gpu.fillna("").astype(str).str.strip(),
     ).sort_values("_t")
     gpu_ids = _gpu_ids(frame)
 
+    # A row whose _gpu is blank on a frame that otherwise has real GPU ids
+    # doesn't say which GPU it came from, so it is excluded from every
+    # aggregate below as well as from the per-GPU traces. A CPU benchmark,
+    # where _gpu is blank on every row, has nothing to exclude it in favour
+    # of, so it keeps all of its rows.
+    stats_frame = frame[frame["_gpu"] != ""] if gpu_ids else frame
+
+    times, lo, mid, hi = _per_timestamp(stats_frame, metric_column)
+
     fig = go.Figure()
     if gpu_ids and gpu_median:
-        grouped = frame.groupby("_t")[metric_column]
-        lo, mid, hi = grouped.min(), grouped.median(), grouped.max()
-        times = list(mid.index)
         # Out along the minima and back along the maxima: one closed polygon,
         # which is how a filled band is expressed as a single trace.
         fig.add_trace(go.Scatter(
             x=times + times[::-1],
-            y=list(lo) + list(hi)[::-1],
+            y=lo + hi[::-1],
             fill="toself", fillcolor=BAND_COLOR, line=dict(width=0),
             name="GPU min–max", hoverinfo="skip", showlegend=False,
         ))
         fig.add_trace(go.Scatter(
-            x=times, y=list(mid), mode="lines+markers",
+            x=times, y=mid, mode="lines+markers",
             name="median across GPUs", line=dict(color=MEDIAN_LINE_COLOR),
         ))
     elif gpu_ids:
@@ -218,7 +258,7 @@ def build_timeline(df, metric_column, label, gpu_median=False):
             COLORSCALE, list(np.linspace(0, 1, len(gpu_ids)))
         )
         for gpu, color in zip(gpu_ids, colors):
-            part = frame[frame["gpu_id"] == gpu]
+            part = frame[frame["_gpu"] == gpu]
             fig.add_trace(go.Scatter(
                 x=part["_t"], y=part[metric_column], mode="lines+markers",
                 name=gpu, line=dict(color=color),
@@ -229,15 +269,15 @@ def build_timeline(df, metric_column, label, gpu_median=False):
             name=label, line=dict(color=MEDIAN_LINE_COLOR), showlegend=False,
         ))
 
-    per_timestamp = frame.groupby("_t")[metric_column].median()
-    rolling = per_timestamp.rolling(ROLLING_WINDOW, min_periods=1).median()
+    # A pd.Series turns the None gaps into NaN, which .rolling().median() skips.
+    rolling = pd.Series(mid, index=times).rolling(ROLLING_WINDOW, min_periods=1).median()
     fig.add_trace(go.Scatter(
         x=list(rolling.index), y=list(rolling), mode="lines",
         name=f"rolling median ({ROLLING_WINDOW})",
         line=dict(dash="dot", color=ROLLING_LINE_COLOR),
     ))
 
-    summary = stats.metric_stats(frame[metric_column].to_numpy(dtype="float64"))
+    summary = stats.metric_stats(stats_frame[metric_column].to_numpy(dtype="float64"))
     if summary["median"] is not None:
         fig.add_hline(
             y=summary["median"],
@@ -257,12 +297,13 @@ def build_timeline(df, metric_column, label, gpu_median=False):
 
 
 def _gpu_ids(frame):
-    """Sorted distinct GPU ids, or [] for a benchmark that reports no GPUs.
+    """Sorted distinct, non-blank ids from the frame's normalised _gpu column.
 
-    CPU benchmarks store an empty string, not NULL, so the emptiness test is
-    on the string rather than on isna().
+    [] means the benchmark reports no GPUs at all (a CPU benchmark, where
+    _gpu is blank on every row). A blank _gpu on a frame that does have real
+    GPU ids means that particular row doesn't say which GPU it came from --
+    it is excluded from this list, from every per-GPU trace, and from every
+    aggregate build_timeline computes, because a reading that can't be placed
+    on a GPU can't be placed on a per-GPU statistic either.
     """
-    if "gpu_id" not in frame.columns:
-        return []
-    values = frame["gpu_id"].dropna().astype(str)
-    return sorted(v for v in values.unique() if v.strip())
+    return sorted(v for v in frame["_gpu"].unique() if v.strip())
