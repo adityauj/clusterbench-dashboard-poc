@@ -11,11 +11,20 @@ selected page's script inline -- there is no separate "navigation" element in
 the resulting tree (position="top" renders as part of the app shell, not as
 a testable widget), so the *tab list* itself is not reachable through
 AppTest. What is reachable is which page's body actually rendered, via
-at.title -- and AppTest.switch_page, which re-resolves the given path against
-st.navigation's page list and would raise if that path didn't match one of
-the registered st.Page entries. Together they prove both pages are correctly
-registered without inventing an assertion for the part that ScriptRunner
-does not expose.
+at.title.
+
+AppTest.switch_page does NOT consult st.navigation's registered page list --
+read from streamlit/testing/v1/app_test.py on this pinned Streamlit (1.61.0),
+it only checks that the given path resolves to a file relative to the main
+script (Path.is_file(), raising ValueError if not) and then hashes the
+page's name from that path. Pointing it at a real file that is not one of
+app.py's registered st.Page entries does not raise either: confirmed by
+probing a throwaway unregistered page file, the follow-up run silently falls
+back to the default page instead of erroring. So the proof that
+views/node.py's path is correctly registered comes entirely from the title
+assertion after the follow-up run below, not from switch_page itself -- a
+bad or missing st.Page path would leave the title reading "Histograms" (the
+default) instead of "Node".
 """
 from streamlit.testing.v1 import AppTest
 

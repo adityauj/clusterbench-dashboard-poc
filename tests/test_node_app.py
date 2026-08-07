@@ -7,6 +7,7 @@ cluster is re-benchmarked.
 """
 import datetime
 import json
+import os
 
 import pytest
 import streamlit as st
@@ -31,11 +32,30 @@ def _run_app():
 
 
 _NO_CAP_ROWS_MSG = (
-    "db.get_partitions('no_cap') returned nothing -- results.db has data (see "
-    "test_db.py), so this points at the no_cap predicate in db.py, not at a "
-    "genuine gap in the dataset. This is the exact shape of the regression "
-    "the README records: a broken cap predicate silently hides every row."
+    "db.get_partitions('no_cap') returned nothing -- most likely this points "
+    "at the no_cap predicate in db.py, not at a genuine gap in the dataset "
+    "(test_db.py pins the query logic against a fixture database, not this "
+    "real results.db, so an openable-but-empty file can't be ruled out from "
+    "here alone). This is the exact shape of the regression the README "
+    "records: a broken cap predicate silently hides every row."
 )
+
+
+def _no_cap_partitions():
+    """Every partition in the uncapped slice, or a loud failure.
+
+    An empty list here does not mean "this database has an unusual shape", it
+    means the cap predicate stopped matching anything -- the regression this
+    project has already had once, where filtering on cpu_power_cap IS NULL
+    alone hid the whole cpu partition, all of OSU, and everything recorded
+    after January 2026. Skipping on it would delete this file's coverage at
+    exactly the moment it is needed. Every scan over db.get_partitions("no_cap")
+    in this file goes through here rather than repeating the assertion, so a
+    fourth site can't be added later without it.
+    """
+    partitions = db.get_partitions("no_cap")
+    assert partitions, _NO_CAP_ROWS_MSG
+    return partitions
 
 
 def _selection(with_gpus):
@@ -54,9 +74,7 @@ def _selection(with_gpus):
     asserted up front rather than folded into the same skip as "no benchmark
     of this GPU-shape happened to be found".
     """
-    partitions = db.get_partitions("no_cap")
-    assert partitions, _NO_CAP_ROWS_MSG
-    for partition in partitions:
+    for partition in _no_cap_partitions():
         for benchmark in db.get_benchmarks("no_cap", (partition,)):
             has_gpus = bool(db.get_gpu_ids("no_cap", (partition,), (benchmark,)))
             if has_gpus is not with_gpus:
@@ -90,6 +108,23 @@ def _select(at, partition, benchmark, node):
     at.selectbox(key="filter_nodes").set_value(node)
     at.run(timeout=30)
     assert at.selectbox(key="filter_nodes").value == node
+
+
+def _expected_gpu_ids(partition, benchmark, node):
+    """The GPU ids this specific node actually reports for this benchmark.
+
+    Not db.get_gpu_ids(cap_mode, partitions, benchmarks), which takes no node
+    argument and so answers a wider question -- every GPU id present
+    anywhere in that partition and benchmark. A partition with a
+    heterogeneous node (a 4-GPU node beside 8-GPU ones) would then demand
+    that the one node chosen for this test report ids it never had, which is
+    exactly the kind of false failure "the dataset grows" rule forbids.
+    Derived from the same rows the page itself draws.
+    """
+    rows = db.get_rows("no_cap", (partition,), (benchmark,), nodes=(node,))
+    return sorted(
+        v for v in rows["gpu_id"].fillna("").astype(str).str.strip().unique() if v
+    )
 
 
 def _timeline_trace_names(at, index=0):
@@ -151,7 +186,7 @@ def test_the_gpu_toggle_still_renders_every_chart():
     "median across GPUs" trace on.
     """
     partition, benchmark, node = _selection(with_gpus=True)
-    gpu_ids = db.get_gpu_ids("no_cap", (partition,), (benchmark,))
+    gpu_ids = _expected_gpu_ids(partition, benchmark, node)
     at = _run_app()
     _select(at, partition, benchmark, node)
 
@@ -267,11 +302,10 @@ def test_a_multi_partition_selection_narrows_the_node_list_to_the_one_kept():
     already discarded, and picking one produces "No data for this selection."
     with nothing on screen to explain why.
     """
-    partitions = db.get_partitions("no_cap")
-    # An empty result here is the no_cap predicate breaking, not a genuinely
-    # tiny dataset -- see _selection's docstring. Only "exactly one partition"
-    # is a real environment gap worth skipping over.
-    assert partitions, _NO_CAP_ROWS_MSG
+    # An empty result from _no_cap_partitions() is the no_cap predicate
+    # breaking, not a genuinely tiny dataset -- see its docstring. Only
+    # "exactly one partition" is a real environment gap worth skipping over.
+    partitions = _no_cap_partitions()
     if len(partitions) < 2:
         pytest.skip("needs at least two partitions to cross")
 
@@ -300,7 +334,7 @@ def test_a_multi_benchmark_selection_narrows_the_toggle_to_the_one_kept():
     distinguishable; picked from the database, never hardcoded.
     """
     shared = None
-    for partition in db.get_partitions("no_cap"):
+    for partition in _no_cap_partitions():
         benchmarks = db.get_benchmarks("no_cap", (partition,))
         gpu_bench = next(
             (b for b in benchmarks if db.get_gpu_ids("no_cap", (partition,), (b,))),
@@ -359,7 +393,7 @@ def _selection_with_an_all_zero_metric():
     Chosen from the database rather than hardcoded, and returns the first
     match so the search stays fast.
     """
-    for partition in db.get_partitions("no_cap"):
+    for partition in _no_cap_partitions():
         for benchmark in db.get_benchmarks("no_cap", (partition,)):
             for node in db.get_nodes("no_cap", (partition,), (benchmark,)):
                 df = db.get_rows(
@@ -370,6 +404,9 @@ def _selection_with_an_all_zero_metric():
                 for label, column in metrics.METRICS:
                     if (df[column] == 0).all():
                         return partition, benchmark, node, label
+    # A genuine environment-shape gap, distinct from an empty
+    # _no_cap_partitions(): a dataset where no metric happens to be all-zero
+    # for any node is a plausible dataset, not a broken predicate.
     pytest.skip(
         "no (partition, benchmark, node) in results.db has a metric that "
         "reads 0 on every row"
@@ -414,43 +451,118 @@ def test_shows_friendly_error_when_the_query_fails_after_filters_are_set(
     assert [e.value for e in at.error] == [
         "Couldn't read results.db, retry in a moment."
     ]
+    # views/node.py and filters.py's own except duckdb.Error branches emit
+    # byte-identical copy, so the assertion above passes whether the page's
+    # branch ran or the filter bar's did and the page never got that far.
+    # Pin the two apart: the filters still hold their values (a filter-bar
+    # failure that actually reached prune() with no options would clear
+    # them, per filters.prune's "leave it alone if the option list is
+    # missing" rule -- these staying set is expected either way, but a gate
+    # message would NOT be, since is_ready reads straight from these same
+    # values) and no gate message is showing (is_ready(SPEC) is still True),
+    # together proving the page got past filters.is_ready to its own query
+    # rather than stopping at the gate.
+    assert at.selectbox(key="filter_partitions").value == partition
+    assert at.selectbox(key="filter_benchmarks").value == benchmark
+    assert at.selectbox(key="filter_nodes").value == node
+    assert [i.value for i in at.info] == []
 
 
-def test_the_node_truncation_caption_matches_the_rendered_count():
-    """A (partition, benchmark) pair whose node list exceeds NODE_OPTION_LIMIT,
-    chosen from the database, so the truncation caption is the branch that
-    renders. Asserted against the actual rendered option count rather than
-    the NODE_OPTION_LIMIT constant, so a caption that printed the wrong
-    number (the bug fixed in filters.py's _render_slot) would fail this test
-    even though the constant itself is still correct.
+def _partition_benchmark_over_the_node_cap():
+    """A (partition, benchmark, all_nodes) triple whose node list exceeds
+    NODE_OPTION_LIMIT, chosen from the database.
+
+    "no (partition, benchmark) pair has more nodes than the cap" is a
+    genuine dataset shape a smaller results.db may have, so it is fine to
+    skip on -- unlike an empty _no_cap_partitions(), which is asserted before
+    this loop even starts.
     """
-    found = None
-    for partition in db.get_partitions("no_cap"):
+    for partition in _no_cap_partitions():
         for benchmark in db.get_benchmarks("no_cap", (partition,)):
             nodes = db.get_nodes("no_cap", (partition,), (benchmark,))
             if len(nodes) > filters.NODE_OPTION_LIMIT:
-                found = (partition, benchmark)
-                break
-        if found:
-            break
-    if found is None:
-        pytest.skip(
-            "no (partition, benchmark) pair in results.db has more nodes "
-            "than NODE_OPTION_LIMIT"
-        )
-    partition, benchmark = found
+                return partition, benchmark, nodes
+    pytest.skip(
+        "no (partition, benchmark) pair in results.db has more nodes "
+        "than NODE_OPTION_LIMIT"
+    )
 
-    at = _run_app()
-    at.selectbox(key="filter_partitions").set_value(partition)
+
+def test_the_node_truncation_caption_matches_the_rendered_count():
+    """With no search and no reinserted selection, len(shown) IS
+    NODE_OPTION_LIMIT -- the old `showing {NODE_OPTION_LIMIT}` and the fixed
+    `showing {len(shown)}` print the identical string either way, so that
+    case cannot tell the fix from the bug. The reinserted selection is what
+    does: `reinserted` is a real node past the first NODE_OPTION_LIMIT
+    matches of `search_term` (the nodes' own shared prefix, so it matches
+    every one of them and total > NODE_OPTION_LIMIT), so it gets prepended
+    onto the capped list and the rendered count becomes
+    NODE_OPTION_LIMIT + 1 -- 51, not 50 -- which is what distinguishes the
+    two versions.
+    """
+    partition, benchmark, all_nodes = _partition_benchmark_over_the_node_cap()
+    search_term = os.path.commonprefix(all_nodes)
+    reinserted = all_nodes[filters.NODE_OPTION_LIMIT]  # past the first 50
+
+    # All four written before the first run, not via set_value() across
+    # several reruns: AppTest's Selectbox.index lookup requires a widget's
+    # session-state value to already be a member of its *previous* render's
+    # options, so writing `reinserted` in after the node widget has already
+    # rendered once with the capped list raises ValueError. Setting it before
+    # any script run at all sidesteps that -- the cascade in filters._options
+    # still resolves partition -> benchmark -> node in the right order within
+    # this one run.
+    at = AppTest.from_file("../views/node.py")
+    at.session_state["filter_partitions"] = partition
+    at.session_state["filter_benchmarks"] = benchmark
+    at.session_state["filter_nodes"] = reinserted
+    at.session_state["filter_node_search"] = search_term
     at.run(timeout=30)
-    assert at.selectbox(key="filter_partitions").value == partition
-    at.selectbox(key="filter_benchmarks").set_value(benchmark)
-    at.run(timeout=30)
-    assert at.selectbox(key="filter_benchmarks").value == benchmark
 
     assert not at.exception
-    rendered = len(at.selectbox(key="filter_nodes").options)
-    total = len(db.get_nodes("no_cap", (partition,), (benchmark,)))
-    assert rendered == filters.NODE_OPTION_LIMIT
+    assert at.selectbox(key="filter_partitions").value == partition
+    assert at.selectbox(key="filter_benchmarks").value == benchmark
+    assert at.selectbox(key="filter_nodes").value == reinserted
+    shown = at.selectbox(key="filter_nodes").options
+    assert len(shown) == filters.NODE_OPTION_LIMIT + 1
+    assert reinserted in shown
+
     captions = [c.value for c in at.caption]
-    assert f"showing {rendered} of {total} — type to narrow" in captions
+    assert (
+        f"showing {filters.NODE_OPTION_LIMIT + 1} of {len(all_nodes)} — "
+        "type to narrow"
+    ) in captions
+
+
+def test_the_node_search_exclusion_caption_appears_when_the_search_drops_the_selection():
+    """The sibling branch: `elif len(shown) > total`. It fires when the
+    search matches nothing at all (total == 0) but the current selection is
+    still reinserted (kept == [node], so len(shown) == 1 > 0) -- the case a
+    single `total > len(shown)` guard would miss, per filters.visible_nodes's
+    docstring. Any partition/benchmark/node works; the node cap is not the
+    thing under test here.
+    """
+    partition, benchmark, node = _selection(with_gpus=False)
+    at = _run_app()
+    _select(at, partition, benchmark, node)
+
+    at.text_input(key="filter_node_search").set_value(
+        "no-real-node-name-contains-this-marker"
+    )
+    at.run(timeout=30)
+
+    assert not at.exception
+    assert at.selectbox(key="filter_nodes").value == node
+    assert at.selectbox(key="filter_nodes").options == [node]
+    captions = [c.value for c in at.caption]
+    assert "showing the current selection, which the search excludes" in captions
+
+
+def test_the_row_count_caption_matches_the_data():
+    partition, benchmark, node = _selection(with_gpus=False)
+    at = _run_app()
+    _select(at, partition, benchmark, node)
+
+    assert not at.exception
+    df = db.get_rows("no_cap", (partition,), (benchmark,), nodes=(node,))
+    assert f"{len(df):,} rows" in [c.value for c in at.caption]
