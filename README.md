@@ -130,7 +130,7 @@ Two deliberate constraints:
 ## Tests
 
 ```bash
-make test        # 163 tests
+make test        # 167 tests
 make check       # byte-compile every source file
 make all         # check, then test
 make smoke       # boot the server and verify a browser-style (gzip) request
