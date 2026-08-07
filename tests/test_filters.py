@@ -241,3 +241,24 @@ def test_seed_leaves_unnamed_keys_alone():
     filters.seed(partition="cpu")
     assert st.session_state[filters.PARTITION_KEY] == "cpu"
     assert st.session_state[filters.BENCHMARK_KEY] == "STREAM"
+
+
+def test_visible_nodes_keeps_a_selection_the_search_excludes():
+    # Reinsertion must not depend on WHY the selection is missing. If it were
+    # guarded on the cap alone, typing a search term that does not match the
+    # current node would hand the widget an options list without its own
+    # stored value, which raises.
+    shown, total = filters.visible_nodes(NODES, search="n00", selected="h22-05")
+    assert "h22-05" in shown
+    assert total == len([n for n in NODES if "n00" in n])
+
+
+def test_visible_nodes_keeps_every_value_of_a_multi_select_node_widget():
+    # A page that declares the Node widget "multi" stores a list. Comparing
+    # that list against the node names never matches, so before normalising,
+    # the selection was dropped and the widget raised on its own value.
+    shown, _total = filters.visible_nodes(
+        NODES, search="", selected=["h22-04", "h22-05"]
+    )
+    assert "h22-04" in shown
+    assert "h22-05" in shown

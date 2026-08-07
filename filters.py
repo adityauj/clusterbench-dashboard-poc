@@ -129,13 +129,21 @@ def visible_nodes(all_nodes, search, selected=None):
     stored value is absent from its options, so the cap must never be allowed
     to hide the selection itself. A value that is not a real node is left out
     -- prune() is what clears it.
+
+    The selection goes through _as_list because a page that declares the Node
+    widget "multi" stores a list where a "single" page stores a scalar.
+    Comparing the raw stored value against the node names silently never
+    matches for a list, and the widget then raises on its own value.
+
+    The returned list is therefore at most NODE_OPTION_LIMIT options *plus*
+    whatever the selection contributes: the cap bounds how much is drawn, and
+    is never allowed to hide the selection.
     """
     term = (search or "").strip().lower()
     matches = [n for n in all_nodes if term in n.lower()] if term else list(all_nodes)
     shown = matches[:NODE_OPTION_LIMIT]
-    if selected is not None and selected in all_nodes and selected not in shown:
-        shown = [selected] + shown
-    return shown, len(matches)
+    kept = [v for v in _as_list(selected) if v in all_nodes and v not in shown]
+    return kept + shown, len(matches)
 
 
 def seed(partition=None, node=None, benchmark=None):
@@ -290,8 +298,16 @@ def _render_slot(name, spec, options):
             st.session_state.get(NODE_KEY),
         )
         _selection_widget("Node", NODE_KEY, spec.node, shown)
-        if total > len(shown):
-            st.caption(f"showing {len(shown)} of {total} — type to narrow")
+        # More matches than the cap means the list was truncated. More shown
+        # than matched means the selection was reinserted over the search --
+        # the case where the reader most needs telling, and the one a single
+        # `total > len(shown)` guard silently skips, because a search matching
+        # nothing leaves total at 0 while the reinserted selection makes the
+        # rendered list 1.
+        if total > NODE_OPTION_LIMIT:
+            st.caption(f"showing {NODE_OPTION_LIMIT} of {total} — type to narrow")
+        elif len(shown) > total:
+            st.caption("showing the current selection, which the search excludes")
     elif name == "from":
         st.date_input("From", value=None, key=DATE_FROM_KEY)
     elif name == "to":
