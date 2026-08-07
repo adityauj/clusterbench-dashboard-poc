@@ -316,7 +316,7 @@ def _render_slot(name, spec, options):
         # nothing leaves total at 0 while the reinserted selection makes the
         # rendered list 1.
         if total > NODE_OPTION_LIMIT:
-            st.caption(f"showing {NODE_OPTION_LIMIT} of {total} — type to narrow")
+            st.caption(f"showing {len(shown)} of {total} — type to narrow")
         elif len(shown) > total:
             st.caption("showing the current selection, which the search excludes")
     elif name == "from":

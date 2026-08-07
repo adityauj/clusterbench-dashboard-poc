@@ -130,7 +130,7 @@ Two deliberate constraints:
 ## Tests
 
 ```bash
-make test        # 148 tests
+make test        # 163 tests
 make check       # byte-compile every source file
 make all         # check, then test
 make smoke       # boot the server and verify a browser-style (gzip) request
@@ -140,7 +140,7 @@ Three layers:
 
 - **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, and the filter spec by writing `st.session_state` directly.
 - **Query tests** — `tests/test_db.py`, against a temp-file fixture database, including a concurrency regression test and timezone-stability tests that run the same query under three `TZ` values. The fixture carries a row of every cap shape, including the only one where the two cap columns disagree — without it the `cpu_power_cap` half of the no-cap predicate could be deleted with the suite still green.
-- **Page tests** — `tests/test_histograms_app.py`, `tests/test_node_app.py`, `tests/test_filters_error_handling.py`, driving the real page script through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate.
+- **Page tests** — `tests/test_histograms_app.py`, `tests/test_node_app.py`, `tests/test_filters_error_handling.py`, `tests/test_app.py`, driving the real page script (or, for the last, `app.py`'s `st.navigation` router) through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate.
 
 One trap worth knowing before writing another page test: `.select()` / `.set_value()` on a value that is not in a widget's options is a **silent no-op in `AppTest`, not an error**. A test can therefore pass or fail for a reason that never raises. Pin the selection (`assert at.selectbox(key=…).value == expected`) before asserting anything that depends on it.
 
