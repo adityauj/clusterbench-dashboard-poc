@@ -2,7 +2,12 @@
 
 A Streamlit dashboard for reading HPC benchmark regression data: pick a partition, a benchmark and a date range, and see how performance, power and thermals are distributed — with the median, the spread around it, and the density of each region of the distribution.
 
-Proof of concept. One page (Histograms) so far; the page navigation is already in place for more.
+Proof of concept. Two pages so far:
+
+- **Histograms** — distributions across a whole selection, one or several `(partition, benchmark)` groups overlaid.
+- **Node** — one node's runs over time, with that node's distribution beside each timeline.
+
+Four more (Correlation, Timeline, Powercap, Interconnect) each get their own spec; tabs are added as they land.
 
 ## Requirements
 
@@ -33,7 +38,7 @@ Two DuckDB/SQLite files live in the repo root and are **gitignored** — they ar
 
 | File | Used? | Notes |
 |---|---|---|
-| `results.db` | **yes** | DuckDB. Single `results` table, 89,117 rows. The only thing the app reads. |
+| `results.db` | **yes** | DuckDB. Single `results` table (89,117 rows as of 2026-08-07, and growing). The only thing the app reads. |
 | `scheduler.db` | **no** | Present but deliberately unused. See below. |
 
 Point the app at a different results database with `RESULTS_DB_PATH`:
@@ -48,17 +53,31 @@ It holds a real `cluster` column with proper names (Alex, Fritz, Helma), joinabl
 
 ### Data quirks that shape the queries
 
-These are not obvious from the schema and each one is load-bearing:
+These are not obvious from the schema and each one is load-bearing. Counts quoted below are dated evidence, not invariants: **the database grows over time and space**, so nothing in the code may depend on a row count, a node count, or a set of observed values. Cap levels, partitions, benchmarks, nodes and GPU ids are all read at query time, never listed in code.
 
 - **There is no cluster column.** Cluster used to be derived from the leading letter of `node_name`, which surfaced in the UI as a bare `a`, `f` or `h` — confusing to read. The dimension was dropped rather than translated: within `results.db` each partition maps to exactly one cluster, so filtering by partition already pins it.
-- **Baseline filter.** Every query applies `WHERE cpu_power_cap IS NULL`. Rows with a non-null power cap are power-cap sweep experiments, not baseline runs — 44,904 of the 89,117 rows are baseline. This is hardcoded for now; a future correlations view will need it to become toggleable.
-- **A `0.0` metric value means "no reading was reported"**, not a measured zero — the data stores it as `0.0` rather than NULL, and it is common: `temperature_c` is 0 on 20,980 of 44,904 baseline rows, `total_power_mem_w` on 8,804. Whole partition/benchmark combinations read all-zero (`spr2tb`/`HPL` temperature, `a40`/`GPU_STREAM` memory power). Current policy: **zeros stay in the histogram bars and are excluded from every statistic**, with a caption on each affected chart saying so. This policy is provisional — see [Known gaps](#known-gaps).
+- **"Not power-capped" is recorded two different ways.** Rows written before roughly 2026-01-30 leave both cap columns NULL; rows written after set both to `0`. Both mean *no cap was applied* — verified: at `gpu_power_cap = 0` a run draws full power and scores like an uncapped one, while caps of 200–400 visibly throttle. So every page but Powercap filters on `(cpu_power_cap IS NULL AND gpu_power_cap IS NULL) OR (cpu_power_cap = 0 AND gpu_power_cap = 0)`, and Powercap filters on `(cpu_power_cap > 0 OR gpu_power_cap > 0)`. The two predicates partition the table exactly, deliberately: a row capped on one column alone would otherwise satisfy neither and vanish from every page. Both live in `db.py` and nowhere else — no page writes its own cap SQL.
+
+  The earlier filter, `cpu_power_cap IS NULL` alone, silently hid every row from the newer era: the whole `cpu` partition, all of the OSU benchmark, and everything recorded after January 2026.
+- **A `0.0` metric value means "no reading was reported"**, not a measured zero — the data stores it as `0.0` rather than NULL, and it is common. Whole partition/benchmark combinations read all-zero (`temperature_c` across the GPU partitions' CPU benchmarks, `total_power_mem_w` across every GPU partition). Current policy: **zeros stay in the chart and are excluded from every statistic**, with a caption on each affected chart saying so. This policy is provisional — see [Known gaps](#known-gaps).
 - **`epoch_timestamp = 0`** on 2,208 rows is a timestamp-capture bug, not corruption — every other column is valid. Those rows are included when no date filter is set and excluded once either bound is picked. That needs an explicit `epoch_timestamp > 0` condition: a To-only filter has no lower bound, so `0 <= to` is trivially true and the rows would otherwise leak in.
 - **Date bounds are UTC**, built with `tzinfo=timezone.utc`. A naive `datetime.timestamp()` is read as host local time, which made the row count for a given date depend on which machine ran the dashboard (2025-09-26 returns 442 rows read as Europe/Berlin vs. 654 as UTC).
 
 ## Reading the charts
 
-Filters (Partition, Benchmark, From, To) sit in one row at the top of the page. Nothing queries until Partition and Benchmark each have a selection.
+Filters sit in one row at the top of the page, and each page declares which of them it wants: Histograms takes Partition and Benchmark as multi-selects; Node takes Partition, Node and Benchmark one at a time, plus a search box for the node list and a `Median across GPUs` toggle. Nothing queries until that page's required filters are all set.
+
+Option lists cascade — choosing a partition narrows Benchmark to what that partition actually ran, and narrows the Node list to the nodes that ran it. Most `(partition, benchmark)` combinations do not exist, so an uncascaded list would offer dead ends. A selection that a narrowed list no longer contains is dropped before the widget is drawn.
+
+### Node
+
+One node, one benchmark, over time. Each metric gets a wide timeline and a narrow histogram side by side, sharing a median: the timeline's dashed horizontal line and the histogram's dashed vertical line mark the same number.
+
+GPU benchmarks store one row per GPU, so a node reports several readings at a single timestamp and they genuinely differ — a single degrading GPU shows up as one line drifting from its siblings. The `Median across GPUs` toggle collapses them to one line plus a shaded min–max band, so the spread survives the collapse rather than being averaged away. It only appears when the selection actually has per-GPU rows. A dotted line tracks the rolling median over a 5-sample window; sampling is irregular, and slow drift is otherwise invisible against run-to-run noise.
+
+The histogram's bin count is `ceil(sqrt(n))`, clamped to 5–50. A single node contributes on the order of ten runs, and ten values across fifty bins is a picket fence rather than a distribution. The panel captions its sample count and bin count so a five-bar chart explains itself.
+
+### Histograms
 
 A **group** is one `(partition, benchmark)` pair, derived from your selection — there is no "Color by" control.
 
@@ -75,13 +94,29 @@ A metric with no non-zero reading in the current selection has no median: no lin
 ```
 app.py                  entry point; st.navigation(position="top") router
 config.py               RESULTS_DB_PATH, env-var overridable
-db.py                   SQL; one short-lived connection per query, st.cache_data(ttl=300)
-filters.py              the horizontal filter row; owns its st.session_state keys
+db.py                   SQL; the two cap predicates, one short-lived connection
+                        per query, st.cache_data(ttl=300)
+filters.py              the horizontal filter row, built from a per-page Spec;
+                        owns its st.session_state keys
+metrics.py              the (label, column) metric list every page shares; pure data
 stats.py                median, range, fluctuation %; pure — no Streamlit, Plotly or DB
 charts.py               Plotly figures; numpy binning, viridis, median lines, annotations
 views/
-  histograms.py         the page: what to draw, and the captions
+  histograms.py         distributions across a selection
+  node.py               one node over time, timeline + histogram per metric
 ```
+
+A page declares what it needs and `filters.py` owns the rest:
+
+```python
+SPEC = filters.Spec(
+    cap_mode="no_cap", partition="single", node="single", benchmark="single",
+    dates=True, gpu_median_toggle=True,
+    required=("partition", "node", "benchmark"),
+)
+```
+
+`is_ready` is derived from `required` rather than hand-written per page, which is what stops six pages drifting apart on when they start querying. The session-state keys are shared across pages, so a Partition chosen on one survives a switch to another — and `filters.seed()` plus `st.switch_page` is all a hand-off needs.
 
 Each file has one job, and the layering is one-directional: `views` → `charts`/`stats`/`db`/`filters`, with `stats.py` at the bottom depending on nothing but numpy.
 
@@ -95,7 +130,7 @@ Two deliberate constraints:
 ## Tests
 
 ```bash
-make test        # 67 tests
+make test        # 148 tests
 make check       # byte-compile every source file
 make all         # check, then test
 make smoke       # boot the server and verify a browser-style (gzip) request
@@ -103,9 +138,11 @@ make smoke       # boot the server and verify a browser-style (gzip) request
 
 Three layers:
 
-- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_config.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure.
-- **Query tests** — `tests/test_db.py`, against a temp-file fixture database, including a concurrency regression test and timezone-stability tests that run the same query under three `TZ` values.
-- **Page tests** — `tests/test_histograms_app.py`, `tests/test_filters_error_handling.py`, driving the real page script through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`.
+- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, and the filter spec by writing `st.session_state` directly.
+- **Query tests** — `tests/test_db.py`, against a temp-file fixture database, including a concurrency regression test and timezone-stability tests that run the same query under three `TZ` values. The fixture carries a row of every cap shape, including the only one where the two cap columns disagree — without it the `cpu_power_cap` half of the no-cap predicate could be deleted with the suite still green.
+- **Page tests** — `tests/test_histograms_app.py`, `tests/test_node_app.py`, `tests/test_filters_error_handling.py`, driving the real page script through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate.
+
+One trap worth knowing before writing another page test: `.select()` / `.set_value()` on a value that is not in a widget's options is a **silent no-op in `AppTest`, not an error**. A test can therefore pass or fail for a reason that never raises. Pin the selection (`assert at.selectbox(key=…).value == expected`) before asserting anything that depends on it.
 
 The root [conftest.py](conftest.py) is empty on purpose: its presence is what puts the repo root on `sys.path` so tests can import the top-level modules. Don't delete it.
 
@@ -121,8 +158,8 @@ Design specs and implementation plans are tracked in the repo:
 - **The zero-reading policy is provisional.** Keeping zeros in the bars while excluding them from the statistics is the current behaviour, not a settled answer. A different treatment is planned; the policy is confined to `stats.py` so that change lands in one place.
 - **A NULL in a metric column would crash the page.** `stats.py` filters NaN; `charts.py` does not, so `np.histogram_bin_edges` raises `ValueError: autodetected range of [nan, nan] is not finite`, and the view's `try/except` covers only the database read. Unreachable on the current data — all five metric columns are fully populated — and it belongs with the zero-policy decision above rather than ahead of it.
 - **`numpy` is imported directly by `stats.py` and `charts.py` but is not pinned in `requirements.txt`**, arriving transitively via pandas/streamlit (2.5.1 in the development venv). Worth pinning.
-- **The baseline power-cap filter is hardcoded.** The power-cap sweep data is not reachable from the UI.
-- **A correlations view is planned** and not yet designed. It is the main reason the power-cap filter will need to become toggleable.
+- **The power-cap sweep is not reachable from the UI yet.** `db.get_rows` already takes a `cap_mode`, and `"capped"` works, but no page passes it until the Powercap page is built.
+- **Four pages are specified but not built** — Correlation, Timeline, Powercap and Interconnect. Each gets its own spec. Two things are already decided for them: Timeline's Benchmark filter is single-select (pooling HPL and STREAM into one dispersion ranking would rank nodes by which benchmark they ran), and a metric that is entirely zero across a Correlation selection reads "No data" rather than leaving a blank cell.
 - **Negative metric values are assumed impossible.** The fluctuation formula divides by the median, so a negative median would render a nonsensical `±-100.0%`. Confirmed as a non-case for this data; noted so it is not mistaken for an oversight.
 
 ## License

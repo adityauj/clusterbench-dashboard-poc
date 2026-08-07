@@ -8,6 +8,7 @@ st.set_page_config(page_title="HPC Regression Dashboard", layout="wide")
 pg = st.navigation(
     [
         st.Page("views/histograms.py", title="Histograms", default=True),
+        st.Page("views/node.py", title="Node"),
     ],
     position="top",
 )
