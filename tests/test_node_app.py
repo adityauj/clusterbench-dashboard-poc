@@ -189,3 +189,29 @@ def test_a_seeded_node_from_another_partition_is_dropped_not_rendered():
     assert [i.value for i in at.info] == [
         "Select Partition, Node and Benchmark to see data."
     ]
+
+
+def test_a_multi_partition_selection_narrows_the_node_list_to_the_one_kept():
+    """Arriving from Histograms, which stores a LIST of partitions.
+
+    This page is single-select, so prune() keeps one of them. The cascade has
+    to narrow from the partition that survives, not from the raw stored list --
+    otherwise the Node box offers nodes belonging to a partition this page has
+    already discarded, and picking one produces "No data for this selection."
+    with nothing on screen to explain why.
+    """
+    partitions = db.get_partitions("no_cap")
+    if len(partitions) < 2:
+        pytest.skip("needs at least two partitions to cross")
+
+    at = AppTest.from_file("../views/node.py")
+    at.session_state["filter_partitions"] = list(partitions[:2])
+    at.run(timeout=30)
+
+    assert not at.exception
+    kept = at.session_state["filter_partitions"]
+    assert kept in partitions
+
+    offered = at.selectbox(key="filter_nodes").options
+    assert offered
+    assert set(offered) <= set(db.get_nodes("no_cap", (kept,)))

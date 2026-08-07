@@ -201,13 +201,24 @@ def _value(key, cardinality):
 
 def _options(spec):
     """Reads the option list for each widget the spec asks for, cascading:
-    benchmarks are narrowed by the chosen partitions, nodes by both."""
+    benchmarks are narrowed by the chosen partitions, nodes by both.
+
+    prune() is called at each level before that level's value is used to
+    narrow the next, not once at the end. Arriving from a page that stored a
+    list of partitions, a single-select page's raw stored value is still that
+    whole list on the first render -- so a cascade reading it unpruned builds
+    the Node list from the union of partitions this page is about to discard,
+    and every rendered node can belong to the wrong one. Pruning as we descend
+    means each level narrows from the value that will actually survive.
+    """
     options = {}
     if spec.partition:
         options["partition"] = db.get_partitions(spec.cap_mode)
+        prune(spec, options)
     partitions = tuple(selected(PARTITION_KEY, spec.partition))
     if spec.benchmark:
         options["benchmark"] = db.get_benchmarks(spec.cap_mode, partitions)
+        prune(spec, options)
     benchmarks = tuple(selected(BENCHMARK_KEY, spec.benchmark))
     if spec.node:
         options["node"] = db.get_nodes(spec.cap_mode, partitions, benchmarks)
