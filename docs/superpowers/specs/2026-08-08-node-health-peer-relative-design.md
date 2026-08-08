@@ -49,9 +49,15 @@ Explicitly **not** in scope, each deferred to its own spec:
 
 The package layout refactor (`2026-08-08-package-layout-refactor-design.md`)
 is approved and moves the nine root modules into `data/`, `analysis/` and
-`ui/`. **This page lands after that refactor**, and every path below is
-written in the target layout. Landing it first would add a tenth root module
-for the refactor to move and rewrite.
+`ui/`. This spec originally required that refactor to land first, and named
+its paths accordingly.
+
+**Reversed 2026-08-08, while writing the implementation plan.** The refactor
+is approved but unstarted, and blocking a feature on an unstarted refactor
+costs more than adding one file to that refactor's move list. Paths below are
+written in the layout that exists today, with `health.py` at the root. The
+plan carries the mapping to the package layout, which is a mechanical rename
+in either direction.
 
 ## The statistic
 
@@ -265,7 +271,7 @@ This is stated in the caption.
 
 | Column | Contents |
 |---|---|
-| Node | node name; hands off to the Node page (see below) |
+| Node | node name; hand-off to the Node page is deferred, see below |
 | z score | signed robust z, `benchmark_score` |
 | z power | signed robust z, `total_power_w` |
 | z mem power | signed robust z, `total_power_mem_w` |
@@ -284,6 +290,18 @@ not against the cohort: the question it answers is "is one of this node's GPUs
 dragging the rest", which is a comparison against its siblings.
 
 ### Hand-off to the Node page
+
+**Deferred to a follow-up, and deliberately not in the first implementation.**
+Found while writing the plan: `st.dataframe` has no click-to-navigate event on
+Streamlit 1.61. `on_select` yields the selected rows, not a click target, and
+the hand-off pattern this repo already uses (`filters.clicked_category` in
+`views/timeline.py`) reads a Plotly selection, which a dataframe does not
+produce. Wiring it means choosing a mechanism — a row-selection handler, or a
+severity bar chart beside the table — and that choice deserves its own
+decision rather than being invented mid-task.
+
+What follows is the constraint that mechanism will have to satisfy, recorded
+now because it is the expensive part to rediscover.
 
 Through the existing `filters.seed()`, exactly as `views/timeline.py` already
 does it — **seeding the node only**, then `st.switch_page`.
@@ -330,22 +348,35 @@ have to rediscover them:
 
 | file | change |
 |---|---|
-| `analysis/health.py` | **new** — `cohort_stats`, `robust_z`, `bucket_runs`, `persistence`, `rank_by_severity`. Pure: no Streamlit, no Plotly, no database. |
-| `analysis/stats.py` | unchanged |
-| `data/db.py` | one new query returning per-(node, timestamp) metric medians for a (partition, benchmark) selection |
-| `ui/filters.py` | the `Cohort` radio and its key |
-| `ui/charts.py` | unchanged — the table is a `st.dataframe`, not a figure |
+| `health.py` | **new** — `runs`, `per_node_stats`, `cohort_stats`, `bucket_index`, `score_runs`, `is_flagged`, `recent`, `persistence`, `worst_gpu`, `node_table`. Pure: no Streamlit, no Plotly, no database. |
+| `stats.py` | unchanged |
+| `db.py` | **unchanged** |
+| `filters.py` | the `Cohort` radio and its key |
+| `charts.py` | unchanged — the table is a `st.dataframe`, not a figure |
 | `views/health.py` | **new** — the page body |
 
 Bucketing, z and persistence are computed in Python rather than SQL. The
 statistic is the part of this page most likely to be argued with and revised,
-and in `analysis/health.py` it can be unit-tested directly against arrays with
-no database in the loop — the same separation `analysis/stats.py` already
-earns its keep by having.
+and in `health.py` it can be unit-tested directly against hand-built frames
+with no database in the loop — the same separation `stats.py` already earns its
+keep by having.
 
-The query returns per-(node, timestamp) medians rather than raw rows, which is
-the one aggregation SQL should own: it is a large reduction (an 8-GPU node's
-rows collapse 8:1) and it is not the part under debate.
+### `db.py` gains no query
+
+An earlier draft of this spec called for a new query returning per-(node,
+timestamp) medians, on the grounds that the GPU collapse is a large reduction
+SQL should own. **Dropped 2026-08-08**, on three counts found while writing the
+plan:
+
+- `db.get_rows` already returns every column this page reads.
+- Its docstring argues explicitly against per-page query shapes — "six per-page
+  query functions would be six copies of one thing, and six places for the cap
+  predicate to drift". A seventh would be the first exception, for a page with
+  no unusual predicate.
+- The reduction is not large in absolute terms. The biggest single (partition,
+  benchmark) slice held roughly 15,000 rows on 2026-08-08. Collapsing that in
+  pandas is imperceptible, and doing it in `health.runs` puts it where it can
+  be tested without a database.
 
 ## Testing
 
