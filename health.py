@@ -101,3 +101,84 @@ def runs(frame, metric_column):
         .rename(columns={metric_column: "value"})
     )
     return collapsed
+
+
+def _mad(values):
+    """Median absolute deviation, unscaled. None below two values.
+
+    One value has a deviation of exactly zero from itself, which is not "this
+    node is perfectly steady" but "this node was never measured twice" -- the
+    same distinction stats.MIN_RANK_SAMPLES exists for. Returning None keeps
+    such a node out of the scale estimate while leaving it in the center.
+    """
+    if values.size < 2:
+        return None
+    return float(np.median(np.abs(values - np.median(values))))
+
+
+def per_node_stats(run_frame):
+    """Each node's own median and MAD across its runs, sorted by node name.
+
+    Computed once for the whole window and reused by every node's cohort:
+    leave-one-out is then dropping one entry from this table rather than
+    regrouping the frame once per node. With 993 nodes in the multinode
+    partition the difference is a thousand groupbys against one.
+    """
+    table = []
+    for name, values in run_frame.groupby("node_name", sort=True)["value"]:
+        array = np.asarray(values, dtype="float64")
+        table.append({
+            "node_name": name,
+            "median": float(np.median(array)),
+            "mad": _mad(array),
+            "count": int(array.size),
+        })
+    return table
+
+
+def cohort_stats(per_node, exclude_node):
+    """Where one node's peers sit, and how much a peer's runs normally move.
+
+    The center is a BETWEEN-node quantity: the median over peer nodes of each
+    peer's own median. The scale is a WITHIN-node one: MAD_SCALE times the
+    median over peer nodes of each peer's own MAD across its runs. That
+    asymmetry is deliberate and two properties of this data force it.
+
+    A run must be scaled by run-level spread. The value being scored is one
+    run; dividing it by the spread of peer node MEDIANS would divide run-level
+    noise by a systematically smaller quantity and inflate every z on the page.
+
+    Between-node spread also collapses on homogeneous hardware. A partition of
+    identically-configured nodes has nearly identical node medians, so their
+    MAD approaches zero and every trivial deviation reads as an enormous z. It
+    is exactly zero whenever a metric reads all-zero, which happens here.
+    Within-node run spread has neither failure mode: it is bounded below by
+    real measurement noise.
+
+    Both halves take one contribution per peer node rather than per peer row.
+    On 2026-08-08 spr2tb held a node with 2,429 runs against a cohort median of
+    15; pooling rows would let that one node define the center the other
+    fourteen are judged against.
+
+    Returns center, scale, and the two contributor counts. center is None below
+    MIN_PEERS peers. scale is None when no peer has two runs, or when every
+    peer's runs are identical -- either way there is no spread to divide by,
+    and the page renders "no spread" rather than inf.
+    """
+    peers = [entry for entry in per_node if entry["node_name"] != exclude_node]
+    medians = [entry["median"] for entry in peers]
+    mads = [entry["mad"] for entry in peers if entry["mad"] is not None]
+
+    if len(medians) < MIN_PEERS:
+        return {
+            "center": None, "scale": None,
+            "peers": len(medians), "scale_peers": len(mads),
+        }
+
+    scale = MAD_SCALE * float(np.median(mads)) if mads else 0.0
+    return {
+        "center": float(np.median(medians)),
+        "scale": scale if scale > 0 else None,
+        "peers": len(medians),
+        "scale_peers": len(mads),
+    }

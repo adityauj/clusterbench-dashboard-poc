@@ -76,3 +76,139 @@ def test_direction_covers_every_shared_metric_and_nothing_else():
     assert set(health.DIRECTION) == {
         column for _, column in metrics.METRICS
     }
+
+
+def run_rows(records):
+    """A frame in the shape health.runs returns."""
+    return pd.DataFrame.from_records(
+        records, columns=["node_name", "epoch_timestamp", "value"]
+    )
+
+
+def evenly_spread_nodes(count, value, spread, start=1000):
+    """`count` nodes, each with two runs `spread` apart, centred on `value`.
+
+    Two runs per node is the minimum that gives every node a within-node MAD,
+    which is what the scale is built from.
+    """
+    records = []
+    for i in range(count):
+        records.append((f"peer{i:02d}", start, value - spread))
+        records.append((f"peer{i:02d}", start + 1, value + spread))
+    return run_rows(records)
+
+
+def test_per_node_stats_reports_one_entry_per_node_with_median_and_mad():
+    frame = run_rows([
+        ("n1", 1, 10.0), ("n1", 2, 20.0), ("n1", 3, 30.0),
+        ("n2", 1, 5.0),
+    ])
+
+    table = health.per_node_stats(frame)
+
+    assert [entry["node_name"] for entry in table] == ["n1", "n2"]
+    assert table[0]["median"] == 20.0
+    assert table[0]["mad"] == 10.0
+    assert table[0]["count"] == 3
+    # One run gives a position but not a spread.
+    assert table[1]["median"] == 5.0
+    assert table[1]["mad"] is None
+    assert table[1]["count"] == 1
+
+
+def test_cohort_stats_excludes_the_node_being_scored():
+    # Nine peers at 100 and one wild node. Scored for the wild node, the
+    # center must be the peers' 100 and not pulled toward the wild value.
+    frame = evenly_spread_nodes(9, value=100.0, spread=1.0)
+    frame = pd.concat([
+        frame,
+        run_rows([("wild", 1000, 1000.0), ("wild", 1001, 1000.0)]),
+    ], ignore_index=True)
+
+    result = health.cohort_stats(health.per_node_stats(frame), "wild")
+
+    assert result["center"] == 100.0
+    assert result["peers"] == 9
+
+
+def test_cohort_stats_weights_every_peer_node_equally():
+    # spr2tb held a node with 2,429 runs against a cohort median of 15 on
+    # 2026-08-08. Pooling rows would let that one node define the center the
+    # others are judged against; one contribution per node must not.
+    busy = [("busy", t, 500.0) for t in range(2000, 2400)]
+    quiet = []
+    for i in range(8):
+        quiet.append((f"peer{i}", 1000, 99.0))
+        quiet.append((f"peer{i}", 1001, 101.0))
+    frame = run_rows(quiet + busy)
+
+    result = health.cohort_stats(health.per_node_stats(frame), "scored")
+
+    # Nine peer nodes: eight at 100 and one at 500. Median of the nine is 100.
+    assert result["peers"] == 9
+    assert result["center"] == 100.0
+
+
+def test_cohort_scale_comes_from_within_node_spread_not_between_node_spread():
+    # Two cohorts with identical node medians but different run-to-run spread
+    # must produce different scales. Dividing a single run by the spread of
+    # peer node medians would make these identical, and inflate every z.
+    tight = evenly_spread_nodes(9, value=100.0, spread=1.0)
+    loose = evenly_spread_nodes(9, value=100.0, spread=10.0)
+
+    tight_stats = health.cohort_stats(health.per_node_stats(tight), "scored")
+    loose_stats = health.cohort_stats(health.per_node_stats(loose), "scored")
+
+    assert tight_stats["center"] == loose_stats["center"] == 100.0
+    assert loose_stats["scale"] == pytest.approx(10 * tight_stats["scale"])
+
+
+def test_cohort_stats_reports_insufficient_peers_below_the_minimum():
+    frame = evenly_spread_nodes(health.MIN_PEERS - 1, value=100.0, spread=1.0)
+
+    result = health.cohort_stats(health.per_node_stats(frame), "scored")
+
+    assert result["center"] is None
+    assert result["scale"] is None
+    assert result["peers"] == health.MIN_PEERS - 1
+
+
+def test_a_one_run_peer_moves_the_center_but_not_the_scale():
+    frame = evenly_spread_nodes(health.MIN_PEERS, value=100.0, spread=2.0)
+    frame = pd.concat(
+        [frame, run_rows([("lonely", 9999, 100.0)])], ignore_index=True
+    )
+
+    result = health.cohort_stats(health.per_node_stats(frame), "scored")
+
+    assert result["peers"] == health.MIN_PEERS + 1
+    assert result["scale_peers"] == health.MIN_PEERS
+
+
+def test_cohort_scale_is_none_when_every_peer_is_identical():
+    # Reachable today: temperature_c reads 0 on roughly half of baseline rows
+    # and whole combinations read all-zero, so a cohort with no spread at all
+    # is a populated case. It must not divide by zero or return inf.
+    records = []
+    for i in range(health.MIN_PEERS):
+        records.append((f"peer{i}", 1000, 42.0))
+        records.append((f"peer{i}", 1001, 42.0))
+
+    result = health.cohort_stats(
+        health.per_node_stats(run_rows(records)), "scored"
+    )
+
+    assert result["center"] == 42.0
+    assert result["scale"] is None
+
+
+def test_cohort_scale_is_none_when_no_peer_has_two_runs():
+    records = [(f"peer{i}", 1000, float(i)) for i in range(health.MIN_PEERS)]
+
+    result = health.cohort_stats(
+        health.per_node_stats(run_rows(records)), "scored"
+    )
+
+    assert result["center"] is not None
+    assert result["scale"] is None
+    assert result["scale_peers"] == 0
