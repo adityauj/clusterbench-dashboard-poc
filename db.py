@@ -27,6 +27,28 @@ CAPPED = "(cpu_power_cap > 0 OR gpu_power_cap > 0)"
 
 CAP_PREDICATES = {"no_cap": NO_CAP, "capped": CAPPED}
 
+# The columns get_rows reads, in results.db's own order. A tuple rather than a
+# literal inside the SELECT because the CSV export writes exactly these names
+# in exactly this order (see export.py) -- two copies of the list would let an
+# exported file drift from the table it claims to mirror. Still a subset of the
+# real table: sub_job_id and the two energy columns are read by no page.
+ROW_COLUMNS = (
+    "partition",
+    "node_name",
+    "benchmark_name",
+    "job_id",
+    "gpu_id",
+    "epoch_timestamp",
+    "uptime_seconds",
+    "benchmark_score",
+    "avg_freq_mhz",
+    "total_power_w",
+    "total_power_mem_w",
+    "temperature_c",
+    "cpu_power_cap",
+    "gpu_power_cap",
+)
+
 # A row that measured a link between two nodes rather than one node on its own.
 # The Interconnect page needs the partitions and benchmarks that report these,
 # and asking the data is what keeps the benchmark's name out of the code: today
@@ -129,22 +151,12 @@ def get_rows(cap_mode, partitions, benchmarks, nodes=None, power_caps=None,
         _in_clause("gpu_power_cap", power_caps, where, params)
     _add_date_bounds(where, params, date_from, date_to)
 
+    # ROW_COLUMNS is interpolated, not parameterised, for the same reason
+    # _distinct interpolates its column name: these are fixed strings owned by
+    # this module and never user input. Every value that reaches a filter is
+    # still bound as a parameter.
     sql = f"""
-        SELECT
-            partition,
-            node_name,
-            benchmark_name,
-            job_id,
-            gpu_id,
-            epoch_timestamp,
-            uptime_seconds,
-            benchmark_score,
-            avg_freq_mhz,
-            total_power_w,
-            total_power_mem_w,
-            temperature_c,
-            cpu_power_cap,
-            gpu_power_cap
+        SELECT {', '.join(ROW_COLUMNS)}
         FROM results
         WHERE {' AND '.join(where)}
     """

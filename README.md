@@ -69,7 +69,9 @@ These are not obvious from the schema and each one is load-bearing. Counts quote
 
 ## Reading the charts
 
-Filters sit in one row at the top of the page, and each page declares which of them it wants: Histograms takes Partition and Benchmark as multi-selects; Node takes Partition, Node and Benchmark one at a time, plus a `Median across GPUs` toggle; Timeline, Interconnect and Health add a `Top X` count; Powercap adds a `Power cap (W)` multi-select; Health adds a `Cohort` radio choosing which window its peers are drawn from. Nothing queries until that page's required filters are all set.
+Filters sit at the top of the page, and each page declares which of them it wants: Histograms takes Partition and Benchmark as multi-selects; Node takes Partition, Node and Benchmark one at a time, plus a `Median across GPUs` toggle; Timeline, Interconnect and Health add a `Top X` count; Powercap adds a `Power cap (W)` multi-select; Health adds a `Cohort` radio choosing which window its peers are drawn from. Nothing queries until that page's required filters are all set.
+
+**The bar is two rows, split by what a widget does.** The first holds everything that decides which rows are queried — the boxes, the dates, `Top X` — and the `Refresh` button that clears the query cache. The second holds only the switches that change how an already-made selection is drawn: `Median across GPUs`, `Show zeros`, `Cohort`. They shared one row until 2026-08-08, which made a toggle look like one more filter; it is not one, and turning `Show zeros` off changes neither the selection nor the statistics. Both rows are cut into the same number of columns, so a switch lines up under a filter box and is the same width as one — cutting the second row to its own widget count spread two toggles to opposite ends of the page. A page declaring no switches (Interconnect) draws no second row rather than an empty one.
 
 **The Node box holds every node and filters as you type** — there is no separate search field. Streamlit's own selectbox and multiselect already narrow their options as you type, so the extra text input was filtering a list the widget could filter itself. It existed only to serve a 50-option render cap, and the cap existed only to keep the list short enough for the box; removing both together is what makes every node reachable. The largest list today is 991 options.
 
@@ -81,13 +83,28 @@ Correlation, Timeline and Powercap are single-select on Partition and Benchmark.
 
 Option lists cascade — choosing a partition narrows Benchmark to what that partition actually ran, and narrows the Node list to the nodes that ran it. Most `(partition, benchmark)` combinations do not exist, so an uncascaded list would offer dead ends. A selection that a narrowed list no longer contains is dropped before the widget is drawn.
 
-**The filter bar is equal columns on every page.** The widths were hand-tuned per widget until 2026-08-07 — a wider Node box, narrower dates — which left the bar ragged and gave each page's bar a different shape. `st.columns(n)` with no weights keeps one filter looking like another, and the Node box stopped needing extra room when its search field went away.
+**The filter bar is equal columns on every page, on both rows.** The widths were hand-tuned per widget until 2026-08-07 — a wider Node box, narrower dates — which left the bar ragged and gave each page's bar a different shape. `st.columns(n)` with no weights keeps one filter looking like another, and the Node box stopped needing extra room when its search field went away. A test asserts it on every page and every row at once, reading each column's weight off the proto.
 
 **Every plot area carries a light border** (`charts.PLOT_BORDER_COLOR`), applied by the chart builders rather than by the pages, so a chart is framed by being a chart. It is drawn from the axis lines rather than as a rectangle shape — a shape would land in `layout.shapes` beside the median lines, which several assertions count. Empty "No data" panels are framed too: an unframed blank in a row of framed panels reads as a rendering failure rather than as a measurement never taken.
 
 **Every chart resets on double-click** — original axis ranges, refitted to the container. That is the way back from any zoom or pan, and it is `charts.PLOT_CONFIG`, passed at every `st.plotly_chart` call because Streamlit takes the Plotly config per chart rather than globally. A test parses `views/*.py` and fails if any call omits it.
 
 **Time plots start their value axis at zero.** Left to fit its data, the axis zooms into whatever narrow band a stable node occupies, and half a percent of drift fills the panel and reads as a collapse — so a wobble is only legible against the size of the number it is a wobble in. This applies to the Node page's timelines and the Timeline page's, where it matters most: those lines were *selected* for swinging widest. The time axis itself is untouched — a date has no zero worth showing, and 1970 is not a baseline. Histograms are unaffected; a count axis already starts at zero.
+
+### Exporting
+
+**Every page carries an `Export CSV` button**, sitting under the row count and above the charts, and every one of them writes the same shape of file: the rows behind what is on screen, with `results.db`'s own column names in `results.db`'s own order (`db.ROW_COLUMNS`, the fourteen columns the pages read — `sub_job_id` and the two energy columns are not queried by anything). Nothing is reformatted on the way out, so a NULL power cap writes as an empty field rather than as a `0` or a `0.0`, and a comma-joined `node_name` survives as one quoted field. Anything a page added for its own drawing is dropped: the Histograms `group` label, the Interconnect `node_a`/`node_b`/`link` split. The file is meant to load back against the table it came from.
+
+Which rows a page exports is the frame its charts were built from, and the two boundaries are deliberate:
+
+- **After the exclusions a page makes because the data cannot be read** — the Powercap runs whose cap level is ambiguous, the Interconnect rows that do not name exactly two nodes. Those are already off the screen and already reported in a warning, so a file carrying them back would be a second, contradictory answer. The count in the caption is the count in the file.
+- **Before `Top X`, `Rank by` and `Show zeros`.** Those three narrow or reorder what is *drawn* from a selection already made; none of them is a filter. A Timeline export holds every node in the partition, not the ten the ranking shows — a file that shrank with a display control would be a trap for anyone recomputing a partition-wide figure from it. The button's help text says so, because "Top 10" beside an export button plainly invites the other reading.
+
+Health is the one page whose export is not what it displays: the table's z scores, recent count and span are that page's arithmetic over peers and none of them is a column of `results.db`, so the button downloads the runs the table was computed from.
+
+The filename is built from the selection rather than from a clock — `clusterbench-timeline-a100-HPL-2026-01-01_to_2026-01-31.csv` — so re-exporting an unchanged view produces the same name and a reader can tell whether they already have it. The page name leads because cap mode is declared in a page's `Spec` rather than by a widget, so it is nowhere in the selection and only `powercap` in the name separates the capped slice from the uncapped one. A wide multi-select names its first three values and counts the rest (`-and37more`), and every value is sanitised, since partition and node names come out of the database.
+
+Streamlit's `download_button` wants the bytes up front — there is no callback that produces them on click — so the CSV is encoded on every rerun of a page that has data. Measured 2026-08-08: the widest selection the dashboard can make, every partition crossed with every benchmark (69,251 rows), encodes in 0.23 s and weighs 5.9 MB, and the widest single `(partition, benchmark)` pair is a fifth of that. Caching it would mean hashing the frame on every rerun to discover whether it had changed, which is not obviously cheaper than re-encoding it.
 
 ### Node
 
@@ -176,8 +193,10 @@ app.py                  entry point; st.navigation(position="top") router
 config.py               RESULTS_DB_PATH, env-var overridable
 db.py                   SQL; the cap and node-pair predicates, one short-lived
                         connection per query, st.cache_data(ttl=300)
-filters.py              the horizontal filter row, built from a per-page Spec;
+filters.py              the two filter rows, built from a per-page Spec;
                         owns its st.session_state keys
+export.py               the CSV button every page carries; shapes the file to
+                        db.ROW_COLUMNS and names it from the selection
 metrics.py              the (label, column) metric list every page shares; pure data
 pairs.py                splits a comma-joined node_name into its two endpoints;
                         pure, and the only place the pair rule is written
@@ -224,7 +243,7 @@ Two deliberate constraints:
 ## Tests
 
 ```bash
-make test        # 445 tests
+make test        # 515 tests
 make check       # byte-compile every source file
 make all         # check, then test
 make smoke       # boot the server and verify a browser-style (gzip) request
@@ -232,9 +251,9 @@ make smoke       # boot the server and verify a browser-style (gzip) request
 
 Three layers:
 
-- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_pairs.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`, `tests/test_health.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, the filter spec by writing `st.session_state` directly, and the health statistics against hand-built frames. Three of those statistics exist twice — a readable singular form and a batched one the page actually calls, since the singular forms took 51.5 s on `multinode` where the batched take 3.6 s — and each batched form is pinned against its counterpart by a test, because they exist only for speed and must never disagree.
+- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_pairs.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`, `tests/test_health.py`, `tests/test_export.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, the filter spec by writing `st.session_state` directly, and the health statistics against hand-built frames. Three of those statistics exist twice — a readable singular form and a batched one the page actually calls, since the singular forms took 51.5 s on `multinode` where the batched take 3.6 s — and each batched form is pinned against its counterpart by a test, because they exist only for speed and must never disagree.
 - **Query tests** — `tests/test_db.py`, against a temp-file fixture database, including a concurrency regression test and timezone-stability tests that run the same query under three `TZ` values. The fixture carries a row of every cap shape, including the only one where the two cap columns disagree — without it the `cpu_power_cap` half of the no-cap predicate could be deleted with the suite still green.
-- **Page tests** — one per page (`tests/test_histograms_app.py`, `test_node_app.py`, `test_correlation_app.py`, `test_timeline_app.py`, `test_powercap_app.py`, `test_interconnect_app.py`, `test_health_app.py`), plus `tests/test_filters_error_handling.py` and `tests/test_app.py`, driving the real page script (or, for the last, `app.py`'s `st.navigation` router) through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate. `tests/figures.py` decodes the base64 arrays Plotly 6 serialises numpy-backed traces into — a test that forgets will not error, it will quietly compare two dicts and pass. `tests/dbshapes.py` holds the shared fixture-finding, and draws the line these suites depend on: an empty option list is the cap-predicate regression and fails loudly, while "no selection of this shape exists" is a plausible dataset and may skip.
+- **Page tests** — one per page (`tests/test_histograms_app.py`, `test_node_app.py`, `test_correlation_app.py`, `test_timeline_app.py`, `test_powercap_app.py`, `test_interconnect_app.py`, `test_health_app.py`), plus `tests/test_export_app.py` (the export button, parametrised across all seven pages at once — seven pages each choosing their own frame is exactly what a per-page reading of the source cannot keep honest; the exported rows are caught by replacing `export.button` with a recorder, since `AppTest`'s `DownloadButton` exposes its label and help but not its `file_name` or its bytes), `tests/test_filters_error_handling.py` and `tests/test_app.py`, driving the real page script (or, for the last, `app.py`'s `st.navigation` router) through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate. `tests/figures.py` decodes the base64 arrays Plotly 6 serialises numpy-backed traces into — a test that forgets will not error, it will quietly compare two dicts and pass. `tests/dbshapes.py` holds the shared fixture-finding, and draws the line these suites depend on: an empty option list is the cap-predicate regression and fails loudly, while "no selection of this shape exists" is a plausible dataset and may skip.
 
 One trap worth knowing before writing another page test: `.select()` / `.set_value()` on a value that is not in a widget's options is a **silent no-op in `AppTest`, not an error**. A test can therefore pass or fail for a reason that never raises. Pin the selection (`assert at.selectbox(key=…).value == expected`) before asserting anything that depends on it.
 
@@ -262,6 +281,7 @@ Not every spec has a plan beside it. `2026-08-07-remaining-four-pages-design.md`
 
   The dashboard-side alternative, not taken: within a fanned run the six real measurements and six cap levels are both present, so **rank-pairing** them (sort measurements by power, sort caps, pair 1:1) would recover all 11,520 rows. Rejected because it is circular for `total_power_w` — using power to assign the cap and then plotting power by cap guarantees a diagonal — though it would be legitimate for score, frequency and temperature. Worth revisiting only as an explicitly labelled "reconstructed" mode.
 
+- **A page test file cannot be run on its own.** `views/health.py` shadows the root `health.py` that `filters.py` imports, because `AppTest.from_file` puts the page script's own directory on `sys.path`. Whichever module pulls `filters` in first therefore decides which `health` the whole session gets: run the full suite and `tests/test_app.py` gets there first through `app.py`, so the root one wins; run `pytest tests/test_node_app.py` alone and the page script gets there first, and every test in the file fails with `partially initialized module 'filters' has no attribute 'Spec'`. Confirmed 2026-08-08, and pre-existing rather than introduced by any one suite. `tests/test_export_app.py` imports the root modules at collection time to sidestep it; the real fix is to rename one of the two files.
 - **Negative metric values are assumed impossible.** The fluctuation formula divides by the median, so a negative median would render a nonsensical `±-100.0%`. Confirmed as a non-case for this data; noted so it is not mistaken for an oversight.
 
 ## License

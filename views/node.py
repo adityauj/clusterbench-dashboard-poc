@@ -5,6 +5,7 @@ import streamlit as st
 
 import charts
 import db
+import export
 import filters
 import metrics
 import stats
@@ -58,6 +59,10 @@ else:
                 st.info("No data for this selection.")
             else:
                 st.caption(f"{len(df):,} rows")
+                # Every row for this node, per-GPU. The "Median across GPUs"
+                # toggle collapses the timeline, not the selection, so the
+                # file holds the readings the median was taken over.
+                export.button("node", df, selection)
 
                 for label, metric_column in metrics.METRICS:
                     timeline_column, histogram_column = st.columns(

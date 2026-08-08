@@ -345,19 +345,36 @@ def render(spec):
 
     prune(spec, options)
 
-    # One horizontal row under the page tabs, in the order the reader scans:
-    # what machine, what benchmark, what time span, then the action.
+    # Two rows, because the widgets are two different kinds of thing. The
+    # first holds everything that narrows the query -- the boxes and the dates
+    # -- plus the button that acts on it; the second holds the switches that
+    # only change how what was selected is drawn. Sharing one row made a
+    # toggle look like one more filter, which it is not: turning "Show zeros"
+    # off does not change the selection or the statistics.
+    #
+    # Both rows are cut into the same number of columns, so a switch lines up
+    # under a filter box and is the same width as one. The alternative, giving
+    # the second row only as many columns as it has widgets, spread two
+    # toggles to opposite ends of the page.
+    inputs = _input_slots(spec)
+    controls = _control_slots(spec, options)
+    width = max(len(inputs), len(controls))
+
     # vertical_alignment="bottom" is what puts the button on the same baseline
     # as the inputs -- without it the button floats level with their labels.
-    slots = _slots(spec, options)
-    columns = st.columns(len(slots), vertical_alignment="bottom")
-    for column, name in zip(columns, slots):
-        with column:
-            _render_slot(name, spec, options)
+    for row in (inputs, controls):
+        if not row:
+            continue
+        columns = st.columns(width, vertical_alignment="bottom")
+        for column, name in zip(columns, row):
+            with column:
+                _render_slot(name, spec, options)
 
 
-def _slots(spec, options):
-    """Each widget this page shows, left to right.
+def _input_slots(spec):
+    """The widgets that decide which rows the page queries, left to right, in
+    the order the reader scans: what machine, what benchmark, what time span,
+    how many to rank, then the action.
 
     Names only: every slot gets an equal share of the row. The widths used to
     be hand-tuned per widget -- a wider Node box, narrower dates -- which left
@@ -365,8 +382,10 @@ def _slots(spec, options):
     next. Equal columns keep one filter looking like another, and the Node box
     no longer needs extra room now that it has no search field beside it.
 
-    The GPU toggle appears only when the current selection actually has
-    per-GPU rows, so the bar's width is per-render, not per-page.
+    Top X is here rather than on the control row despite narrowing only what
+    is drawn: it is a box, and the row is split by what the widgets look like
+    as much as by what they do. Refresh is here for the same reason -- it
+    clears the query cache, so it belongs beside the things being queried.
     """
     slots = []
     if spec.partition:
@@ -382,13 +401,27 @@ def _slots(spec, options):
         slots.append("to")
     if spec.top_x:
         slots.append("top_x")
+    slots.append("refresh")
+    return slots
+
+
+def _control_slots(spec, options):
+    """The switches that change how the selection is drawn, left to right.
+
+    Empty for a page that declares none -- Interconnect, whose every chart is
+    a ranking of medians and deviations -- and render() then draws no second
+    row at all rather than an empty one.
+
+    The GPU toggle appears only when the current selection actually has
+    per-GPU rows, so this row's contents are per-render, not per-page.
+    """
+    slots = []
     if spec.gpu_median_toggle and options.get("gpu_ids"):
         slots.append("gpu_median")
     if spec.zero_toggle:
         slots.append("show_zeros")
     if spec.cohort_toggle:
         slots.append("cohort")
-    slots.append("refresh")
     return slots
 
 

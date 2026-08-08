@@ -28,6 +28,58 @@ default) instead of "Node".
 """
 from streamlit.testing.v1 import AppTest
 
+# Every page, so the filter-bar assertions below cover the shared code on all
+# of them at once -- a per-page override of a bar that is supposed to look the
+# same everywhere would be exactly the regression.
+PAGE_PATHS = [
+    "views/histograms.py",
+    "views/node.py",
+    "views/correlation.py",
+    "views/timeline.py",
+    "views/powercap.py",
+    "views/interconnect.py",
+    "views/health.py",
+]
+
+# What lives on the second filter row: the switches that change how a
+# selection is drawn rather than what it holds.
+SWITCHES = {"toggle", "radio"}
+
+
+def _filter_rows(page):
+    """The filter bar's rows, as lists of the widget types each one holds.
+
+    Every column container on the page, which is the filter bar and nothing
+    else *provided no selection has been made* -- the chart grids are columns
+    too, and they only exist once a page has data. So these assertions run on
+    a freshly switched-to page, before any filter is chosen.
+    """
+    rows = []
+    for block in page.main.children.values():
+        columns = [
+            child for child in getattr(block, "children", {}).values()
+            if getattr(child, "type", None) == "column"
+        ]
+        if not columns:
+            continue
+        rows.append(columns)
+    return rows
+
+
+def _widget_types(columns):
+    return [
+        getattr(element, "type", None)
+        for column in columns
+        for element in getattr(column, "children", {}).values()
+    ]
+
+
+def _page(at, path):
+    page = at.switch_page(path)
+    page.run(timeout=60)
+    assert not page.exception, f"{path} raised on boot"
+    return page
+
 
 def test_app_boots_to_histograms_by_default():
     at = AppTest.from_file("../app.py")
@@ -145,35 +197,76 @@ def test_every_page_renders_its_filter_bar_as_equal_columns():
 
     st.columns(n) with no weights produces equal columns, and the proto
     records each column's weight -- so "all equal" is checkable rather than
-    only visible. Checked on every page at once, because the bar is shared
-    code and a per-page override would be exactly the regression.
+    only visible. Every row of the bar, not only the first: the switches moved
+    to a second row on 2026-08-08, and a row nobody asserts over is a row free
+    to drift.
     """
     at = AppTest.from_file("../app.py")
     at.run(timeout=30)
 
-    for path in [
-        "views/histograms.py",
-        "views/node.py",
-        "views/correlation.py",
-        "views/timeline.py",
-        "views/powercap.py",
-        "views/interconnect.py",
-    ]:
-        page = at.switch_page(path)
-        page.run(timeout=60)
-        assert not page.exception, f"{path} raised on boot"
-
-        # The filter bar is the first column container on the page; the chart
-        # grids come later and are allowed their own proportions.
-        bar = next(
-            block for block in page.main.children.values()
-            if any(
-                getattr(child, "type", None) == "column"
-                for child in getattr(block, "children", {}).values()
+    for path in PAGE_PATHS:
+        page = _page(at, path)
+        rows = _filter_rows(page)
+        assert rows, f"{path} rendered no filter bar"
+        for index, columns in enumerate(rows):
+            weights = {column.proto.weight for column in columns}
+            assert len(weights) == 1, (
+                f"{path} filter row {index} has uneven columns: {weights}"
             )
+
+
+def test_the_two_filter_rows_are_cut_to_the_same_width():
+    """A switch is meant to line up under a filter box and be the same width
+    as one. Two rows cut independently would put a toggle at whatever width
+    its own row happened to divide into."""
+    at = AppTest.from_file("../app.py")
+    at.run(timeout=30)
+
+    for path in PAGE_PATHS:
+        page = _page(at, path)
+        rows = _filter_rows(page)
+        widths = {len(columns) for columns in rows}
+        assert len(widths) == 1, f"{path} filter rows differ in width: {widths}"
+
+
+def test_the_switches_sit_on_their_own_row_below_the_filters():
+    """A toggle beside a selectbox reads as one more filter, which it is not:
+    turning "Show zeros" off changes neither the selection nor the statistics.
+    So the boxes, the dates and the buttons take the first row and the
+    switches take the second.
+    """
+    at = AppTest.from_file("../app.py")
+    at.run(timeout=30)
+
+    for path in PAGE_PATHS:
+        page = _page(at, path)
+        rows = _filter_rows(page)
+        assert 1 <= len(rows) <= 2, f"{path} rendered {len(rows)} filter rows"
+
+        first = _widget_types(rows[0])
+        assert first, f"{path} has an empty first filter row"
+        assert not SWITCHES & set(first), (
+            f"{path} left a switch on the filter row: {first}"
         )
-        weights = {
-            child.proto.weight for child in bar.children.values()
-            if getattr(child, "type", None) == "column"
-        }
-        assert len(weights) == 1, f"{path} filter bar has uneven columns: {weights}"
+
+        if len(rows) == 2:
+            second = _widget_types(rows[1])
+            assert second, f"{path} rendered an empty switch row"
+            assert set(second) <= SWITCHES, (
+                f"{path} put something other than a switch on the second row: "
+                f"{second}"
+            )
+
+
+def test_a_page_that_declares_no_switches_renders_only_one_filter_row():
+    """Interconnect is the case: every chart on it is a ranking of medians and
+    deviations, which have always excluded zeros, so a "Show zeros" toggle
+    would visibly do nothing and the page does not declare one. An empty
+    second row would be a band of whitespace explaining itself to nobody.
+    """
+    at = AppTest.from_file("../app.py")
+    at.run(timeout=30)
+
+    page = _page(at, "views/interconnect.py")
+
+    assert len(_filter_rows(page)) == 1

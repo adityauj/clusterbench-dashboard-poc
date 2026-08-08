@@ -6,6 +6,7 @@ import streamlit as st
 
 import charts
 import db
+import export
 import filters
 import metrics
 import stats
@@ -72,6 +73,7 @@ else:
                 st.info("No data for this selection.")
             else:
                 st.caption(f"{len(df):,} rows")
+                export.button("correlation", df, selection)
 
                 # Which metrics were never read at all, said once at the top
                 # rather than repeated by every cell and panel that had to give

@@ -5,6 +5,7 @@ import streamlit as st
 
 import charts
 import db
+import export
 import filters
 import metrics
 import stats
@@ -48,6 +49,11 @@ else:
                 st.info("No data for this selection.")
             else:
                 st.caption(f"{len(df):,} rows")
+                # Exported before the group label is assigned, so the file
+                # carries results.db's columns and nothing this page invented.
+                # export.to_csv would drop `group` either way; taking the
+                # frame here says why it is not in the file.
+                export.button("histograms", df, selection)
 
                 df = df.assign(**{
                     GROUP_COLUMN: df["partition"] + " · " + df["benchmark_name"]

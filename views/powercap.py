@@ -5,6 +5,7 @@ import streamlit as st
 
 import charts
 import db
+import export
 import filters
 import metrics
 import stats
@@ -122,6 +123,13 @@ else:
                         "does not say which measurement belongs to which cap."
                     )
                     st.caption(AMBIGUOUS_CAP_NOTE)
+
+                # `frame`, not `swept`: the ambiguous rows are off the screen
+                # and the warning above has just said so, and a file holding
+                # rows the page reported as unusable would be a second,
+                # contradictory answer. The count in the caption is the count
+                # in the file.
+                export.button("powercap", frame, selection)
 
                 columns = st.columns(2)
                 for i, (label, metric_column) in enumerate(metrics.METRICS):

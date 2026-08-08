@@ -5,6 +5,7 @@ import duckdb
 import streamlit as st
 
 import db
+import export
 import filters
 import health
 import metrics
@@ -123,6 +124,16 @@ else:
                     f"and benchmark · the recent count and the span describe "
                     f"{sort_label}, the metric this table is ranked by"
                 )
+
+                # The runs the table was computed from, not the table. The z
+                # scores, the recent count and the span are this page's
+                # arithmetic over peers, and none of them is a column of
+                # results.db -- exporting them would break the one promise the
+                # button makes on every other page, that the file loads back
+                # against the table it came from. It is also the whole
+                # selection rather than the Top X rows on screen, for the
+                # reason Timeline records: a ranking narrows what is drawn.
+                export.button("health", df, selection)
 
                 display = shown[["node_name"]].rename(
                     columns={"node_name": "Node"}

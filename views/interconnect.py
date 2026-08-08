@@ -5,6 +5,7 @@ import streamlit as st
 
 import charts
 import db
+import export
 import filters
 import metrics
 import pairs
@@ -73,6 +74,13 @@ else:
                         f"{dropped:,} rows do not name exactly two nodes and "
                         "are not shown."
                     )
+
+                # `pair_rows`, so the file matches the rankings: rows that do
+                # not name exactly two nodes are excluded here exactly as they
+                # are on screen. node_a, node_b and link are this page's own
+                # split and export.to_csv drops them -- node_name still holds
+                # both endpoints, comma-joined, as results.db stores it.
+                export.button("interconnect", pair_rows, selection)
 
                 for label, metric_column in metrics.METRICS:
                     unit = metrics.UNITS[metric_column]

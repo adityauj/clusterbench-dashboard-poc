@@ -5,6 +5,7 @@ import streamlit as st
 
 import charts
 import db
+import export
 import filters
 import metrics
 import stats
@@ -75,6 +76,11 @@ else:
                     f"{df['node_name'].nunique():,} nodes · "
                     "click a bar to open that node"
                 )
+                # Every node in the selection, not the Top X the rankings
+                # draw: the ranking narrows what is shown, and a file holding
+                # ten of the partition's nodes because a display control said
+                # ten would be a trap for anyone recomputing from it.
+                export.button("timeline", df, selection)
 
                 for label, metric_column in metrics.METRICS:
                     ranked, skipped = stats.rank_by_fluctuation(
