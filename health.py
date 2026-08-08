@@ -204,26 +204,117 @@ def bucket_index(timestamps, width_days, origin):
     ).astype("int64")
 
 
+def _median_without(sorted_values, position):
+    """Median of an already-sorted array with one element removed.
+
+    Indexes around the hole instead of building a shortened array, which is
+    what makes every node's leave-one-out center a constant-time lookup.
+    """
+    remaining = sorted_values.size - 1
+    if remaining <= 0:
+        return None
+
+    def at(i):
+        return sorted_values[i if i < position else i + 1]
+
+    if remaining % 2:
+        return float(at(remaining // 2))
+    return float((at(remaining // 2 - 1) + at(remaining // 2)) / 2.0)
+
+
+def all_cohort_stats(per_node):
+    """Every node's cohort_stats, computed in one pass over the window.
+
+    cohort_stats answers this for one node in time proportional to the cohort
+    size, so calling it once per node is quadratic. Measured before this
+    existed: the 991-node multinode partition took 51 seconds in bucketed mode,
+    which is ~50 buckets times 991 nodes times five metrics. Every node's
+    cohort is the same set of peers minus one element, so sorting the medians
+    and the MADs once per window and indexing around the hole gives each node's
+    answer in constant time.
+
+    A test pins this against cohort_stats node by node; the two must not drift.
+    """
+    names = [entry["node_name"] for entry in per_node]
+    medians = np.array(
+        [entry["median"] for entry in per_node], dtype="float64"
+    )
+    order = np.argsort(medians, kind="stable")
+    sorted_medians = medians[order]
+    rank = np.empty(len(names), dtype="int64")
+    rank[order] = np.arange(len(names))
+
+    with_mad = [entry for entry in per_node if entry["mad"] is not None]
+    mads = np.array([entry["mad"] for entry in with_mad], dtype="float64")
+    mad_order = np.argsort(mads, kind="stable")
+    sorted_mads = mads[mad_order]
+    mad_rank = {
+        with_mad[original]["node_name"]: slot
+        for slot, original in enumerate(mad_order)
+    }
+
+    found = {}
+    for i, name in enumerate(names):
+        peers = len(names) - 1
+        scale_peers = len(mads) - (1 if name in mad_rank else 0)
+        if peers < MIN_PEERS:
+            found[name] = {
+                "center": None, "scale": None,
+                "peers": peers, "scale_peers": scale_peers,
+            }
+            continue
+
+        if not scale_peers:
+            scale = 0.0
+        elif name in mad_rank:
+            scale = MAD_SCALE * _median_without(sorted_mads, mad_rank[name])
+        else:
+            scale = MAD_SCALE * float(np.median(sorted_mads))
+
+        found[name] = {
+            "center": _median_without(sorted_medians, rank[i]),
+            "scale": scale if scale > 0 else None,
+            "peers": peers,
+            "scale_peers": scale_peers,
+        }
+    return found
+
+
 def _apply_cohort(scored, members, per_node, width_days):
     """Writes z and its provenance for one window's rows.
 
     Returns the row labels whose cohort was too thin, so the caller can try a
     wider window for exactly those and leave the rest alone.
+
+    Written as four whole-column assignments rather than four per node: on the
+    multinode partition the per-node form was 991 nodes times 50 buckets times
+    five metrics of pandas .loc overhead, which cost seconds on its own.
     """
-    thin = []
-    for node, rows in scored.loc[members].groupby("node_name", sort=True):
-        cohort = cohort_stats(per_node, node)
-        scored.loc[rows.index, "peers"] = cohort["peers"]
-        scored.loc[rows.index, "scale_peers"] = cohort["scale_peers"]
-        if cohort["center"] is None:
-            thin.extend(rows.index)
-            continue
-        scored.loc[rows.index, "width_days"] = width_days
-        if cohort["scale"] is not None:
-            scored.loc[rows.index, "z"] = (
-                (rows["value"] - cohort["center"]) / cohort["scale"]
-            )
-    return thin
+    if not len(members):
+        return []
+
+    cohorts = all_cohort_stats(per_node)
+    nodes = scored.loc[members, "node_name"]
+    centers = nodes.map(lambda n: cohorts[n]["center"]).astype("float64")
+    scales = nodes.map(lambda n: cohorts[n]["scale"]).astype("float64")
+
+    scored.loc[members, "peers"] = nodes.map(
+        lambda n: cohorts[n]["peers"]
+    ).to_numpy()
+    scored.loc[members, "scale_peers"] = nodes.map(
+        lambda n: cohorts[n]["scale_peers"]
+    ).to_numpy()
+
+    scorable = centers.notna()
+    if scorable.any():
+        rows = scorable[scorable].index
+        scored.loc[rows, "width_days"] = width_days
+        # NaN scale propagates to a NaN z, which is exactly the "no spread"
+        # state -- no branch needed, and none that could disagree with it.
+        scored.loc[rows, "z"] = (
+            (scored.loc[rows, "value"] - centers[rows]) / scales[rows]
+        )
+    return list(scorable[~scorable].index)
 
 
 def score_runs(run_frame, mode):
@@ -391,3 +482,136 @@ def worst_gpu(frame, node, metric_column):
     deviations = per_gpu - node_median
     gpu_id = deviations.abs().idxmax()
     return {"gpu_id": str(gpu_id), "deviation": float(deviations.loc[gpu_id])}
+
+
+def worst_gpus(frame, metric_column):
+    """Every node's worst_gpu, in one pass, keyed by node name.
+
+    The batched form, for the same reason recent_windows exists: one groupby
+    beats one boolean mask per node over the whole frame. Nodes with no
+    reporting GPU, or only one, are absent from the mapping rather than mapped
+    to None, so a caller's `.get(node)` gives the same falsy answer either way.
+    """
+    usable = frame.dropna(subset=[metric_column])
+    usable = usable[(usable["gpu_id"].notna()) & (usable["gpu_id"] != "")]
+    usable = usable[usable[metric_column] != 0]
+    if usable.empty:
+        return {}
+
+    per_gpu = usable.groupby(
+        ["node_name", "gpu_id"], sort=True
+    )[metric_column].median()
+
+    found = {}
+    for node, gpus in per_gpu.groupby(level="node_name"):
+        if gpus.size < 2:
+            continue
+        deviations = gpus - float(gpus.median())
+        label = deviations.abs().idxmax()
+        found[node] = {
+            "gpu_id": str(label[1]),
+            "deviation": float(deviations.loc[label]),
+        }
+    return found
+
+
+def _severity(z, metric_column):
+    """How bad a z is, as a number that always sorts worst-first descending.
+
+    The table displays the signed z, because the sign is what tells the reader
+    which way a node is unusual. Sorting needs a single magnitude, and it has
+    to respect direction: sorting signed values would answer "which is
+    lowest", which is only the same question for the metrics where lower is
+    worse.
+    """
+    if z is None or np.isnan(z):
+        # Sorts last under a descending sort, so a node that could not be
+        # scored never occupies the top of a worklist. Confined to the sort
+        # key, which is dropped before the table is returned -- an infinity
+        # must never reach a displayed column.
+        return -np.inf
+    worse = DIRECTION[metric_column]
+    if worse == WORSE_LOWER:
+        return -z
+    if worse == WORSE_HIGHER:
+        return z
+    return abs(z)
+
+
+def node_table(frame, mode, sort_column):
+    """One row per node: a z per metric, a persistence count and a span.
+
+    Returns (table, counts). counts carries the disclosures the page captions:
+    how many nodes had too few peers to score, how many sat in a cohort with no
+    spread, and how many nodes there were in total. Those two states are
+    counted separately because they are different sentences -- "not enough
+    neighbours" and "every neighbour identical" -- and collapsing them would
+    leave the reader unable to tell a thin partition from a uniform one.
+
+    The persistence count, the span and width_days all come from the SORT
+    metric's scoring, because that is the metric the reader is ranking by.
+    Changing the sort changes those columns, which the page states in its
+    caption rather than leaving as a surprise.
+    """
+    windows = {}
+    for _, column in metrics.METRICS:
+        windows[column] = recent_windows(score_runs(runs(frame, column), mode))
+    gpus = worst_gpus(frame, sort_column)
+    nodes = sorted(frame["node_name"].unique())
+    blank = frame.iloc[0:0]
+
+    insufficient = 0
+    no_spread = 0
+    records = []
+    for node in nodes:
+        record = {"node_name": node}
+        for _, column in metrics.METRICS:
+            record[f"z_{column}"] = _persistence_from(
+                windows[column].get(node, blank), column
+            )["z"]
+
+        sort_window = windows[sort_column].get(node, blank)
+        counts = _persistence_from(sort_window, sort_column)
+        record.update({
+            "bad": counts["bad"],
+            "total": counts["total"],
+            "first": counts["first"],
+            "last": counts["last"],
+        })
+
+        if sort_window.empty:
+            # The metric read zero on every one of this node's runs, so there
+            # is nothing to place against its peers. Counted as insufficient
+            # rather than left uncounted: the row shows no number either way,
+            # and a caption that skipped it would not add up.
+            record["width_days"] = WHOLE_RANGE
+            record["peers"] = 0
+            insufficient += 1
+        else:
+            record["width_days"] = sort_window["width_days"].iloc[-1]
+            record["peers"] = int(sort_window["peers"].iloc[-1])
+            if record["peers"] < MIN_PEERS:
+                insufficient += 1
+            elif counts["z"] is None:
+                no_spread += 1
+
+        gpu = gpus.get(node)
+        record["worst_gpu_id"] = gpu["gpu_id"] if gpu else None
+        record["worst_gpu_deviation"] = gpu["deviation"] if gpu else None
+
+        records.append(record)
+
+    table = pd.DataFrame.from_records(records)
+    table["_severity"] = [
+        _severity(z, sort_column) for z in table[f"z_{sort_column}"]
+    ]
+    table = (
+        table.sort_values("_severity", ascending=False)
+        .drop(columns="_severity")
+        .reset_index(drop=True)
+    )
+    return table, {
+        "insufficient": insufficient,
+        "no_spread": no_spread,
+        "nodes": len(nodes),
+    }

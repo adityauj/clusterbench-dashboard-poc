@@ -214,6 +214,27 @@ def test_cohort_scale_is_none_when_no_peer_has_two_runs():
     assert result["scale_peers"] == 0
 
 
+def test_all_cohort_stats_matches_cohort_stats_for_every_node():
+    # score_runs takes the batched path for speed; the two must not drift.
+    # Mixed shapes on purpose: an even and an odd cohort size both exercise
+    # the index-around-the-hole median, and a one-run node exercises the
+    # branch where the excluded node contributes no MAD.
+    for extra in ([], [("lonely", 9999, 123.0)]):
+        frame = evenly_spread_nodes(health.MIN_PEERS + 1, 100.0, spread=2.0)
+        frame = pd.concat(
+            [frame, run_rows([("odd", 1000, 7.0), ("odd", 1001, 19.0)])]
+            + ([run_rows(extra)] if extra else []),
+            ignore_index=True,
+        )
+        table = health.per_node_stats(frame)
+
+        batched = health.all_cohort_stats(table)
+
+        for entry in table:
+            node = entry["node_name"]
+            assert batched[node] == health.cohort_stats(table, node), node
+
+
 def test_bucket_index_counts_fixed_windows_from_the_origin():
     origin = 1_000_000
     day = health.SECONDS_PER_DAY
@@ -510,3 +531,118 @@ def test_worst_gpu_is_none_when_only_one_gpu_reported():
     ])
 
     assert health.worst_gpu(frame, "n1", "benchmark_score") is None
+
+
+def test_worst_gpus_matches_worst_gpu_for_every_node():
+    # node_table takes the batched path for speed; the two must not drift.
+    frame = gpu_rows([
+        ("n1", 100, "0", 100.0), ("n1", 100, "1", 60.0),
+        ("n2", 100, "0", 50.0), ("n2", 100, "1", 50.0),
+        ("lonely", 100, "0", 10.0),
+        ("cpu", 100, "", 10.0),
+    ])
+
+    batched = health.worst_gpus(frame, "benchmark_score")
+
+    for node in ("n1", "n2", "lonely", "cpu"):
+        single = health.worst_gpu(frame, node, "benchmark_score")
+        assert batched.get(node) == single
+
+
+def full_rows(node_values, timestamps=(1000, 1001, 1002)):
+    """A raw frame carrying every metric in metrics.METRICS.
+
+    Each node gets the same value on every metric, which is enough for the
+    assembly tests: the per-metric statistic is already pinned above.
+    """
+    import metrics
+    records = []
+    for node, value in node_values.items():
+        for t in timestamps:
+            record = {
+                "node_name": node, "epoch_timestamp": t, "gpu_id": "",
+            }
+            for _, column in metrics.METRICS:
+                record[column] = value
+            records.append(record)
+    return pd.DataFrame.from_records(records)
+
+
+def test_node_table_has_one_row_per_node_and_a_z_column_per_metric():
+    import metrics
+    values = {f"peer{i:02d}": 100.0 + i for i in range(health.MIN_PEERS + 2)}
+
+    table, counts = health.node_table(
+        full_rows(values), health.POOLED, "benchmark_score"
+    )
+
+    assert len(table) == len(values)
+    assert counts["nodes"] == len(values)
+    for _, column in metrics.METRICS:
+        assert f"z_{column}" in table.columns
+
+
+def test_node_table_sorts_the_worst_node_first_for_a_lower_is_worse_metric():
+    values = {f"peer{i:02d}": 100.0 for i in range(health.MIN_PEERS + 1)}
+    # Give the peers some within-node spread so the scale is defined.
+    frame = full_rows(values)
+    frame.loc[frame["epoch_timestamp"] == 1000, "benchmark_score"] = 98.0
+    frame.loc[frame["epoch_timestamp"] == 1002, "benchmark_score"] = 102.0
+    slow = full_rows({"slow": 10.0})
+    frame = pd.concat([frame, slow], ignore_index=True)
+
+    table, _ = health.node_table(frame, health.POOLED, "benchmark_score")
+
+    assert table["node_name"].iloc[0] == "slow"
+
+
+def test_node_table_sorts_the_hottest_node_first_for_a_higher_is_worse_metric():
+    values = {f"peer{i:02d}": 50.0 for i in range(health.MIN_PEERS + 1)}
+    frame = full_rows(values)
+    frame.loc[frame["epoch_timestamp"] == 1000, "temperature_c"] = 49.0
+    frame.loc[frame["epoch_timestamp"] == 1002, "temperature_c"] = 51.0
+    hot = full_rows({"hot": 90.0})
+    frame = pd.concat([frame, hot], ignore_index=True)
+
+    table, _ = health.node_table(frame, health.POOLED, "temperature_c")
+
+    assert table["node_name"].iloc[0] == "hot"
+
+
+def test_node_table_counts_the_nodes_it_could_not_score():
+    values = {f"peer{i:02d}": 100.0 for i in range(3)}
+
+    table, counts = health.node_table(
+        full_rows(values), health.POOLED, "benchmark_score"
+    )
+
+    assert counts["insufficient"] == 3
+    assert table["z_benchmark_score"].isna().all()
+
+
+def test_node_table_counts_a_cohort_with_no_spread_separately():
+    # Every node identical: peers are plentiful, spread is nil. That is a
+    # different sentence from "too few peers" and the page says so.
+    values = {f"peer{i:02d}": 100.0 for i in range(health.MIN_PEERS + 2)}
+
+    _, counts = health.node_table(
+        full_rows(values), health.POOLED, "benchmark_score"
+    )
+
+    assert counts["insufficient"] == 0
+    assert counts["no_spread"] == counts["nodes"]
+
+
+def test_node_table_never_reports_an_infinite_z():
+    # The severity sort uses -inf as its "could not score" sentinel; that must
+    # never reach a displayed column.
+    values = {f"peer{i:02d}": 100.0 for i in range(health.MIN_PEERS + 2)}
+    table, _ = health.node_table(
+        full_rows(values), health.POOLED, "benchmark_score"
+    )
+
+    import metrics
+    for _, column in metrics.METRICS:
+        assert not np.isinf(
+            np.asarray(table[f"z_{column}"], dtype="float64")
+        ).any()
