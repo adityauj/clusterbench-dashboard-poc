@@ -182,3 +182,23 @@ def cohort_stats(per_node, exclude_node):
         "peers": len(medians),
         "scale_peers": len(mads),
     }
+
+
+# The width reported for a run scored against the whole frame: pooled mode
+# always, and bucketed mode once every width has been tried and none reached
+# MIN_PEERS.
+WHOLE_RANGE = None
+
+
+def bucket_index(timestamps, width_days, origin):
+    """Which fixed-width window each timestamp falls in, counted from origin.
+
+    The origin is passed in rather than taken from the timestamps so that the
+    same run lands in the same bucket regardless of which subset of the frame
+    is being processed -- a bucket boundary that moved as rows were filtered
+    out would make the widening loop in score_runs non-deterministic.
+    """
+    width = width_days * SECONDS_PER_DAY
+    return (
+        (np.asarray(timestamps, dtype="int64") - origin) // width
+    ).astype("int64")

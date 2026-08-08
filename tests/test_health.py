@@ -212,3 +212,22 @@ def test_cohort_scale_is_none_when_no_peer_has_two_runs():
     assert result["center"] is not None
     assert result["scale"] is None
     assert result["scale_peers"] == 0
+
+
+def test_bucket_index_counts_fixed_windows_from_the_origin():
+    origin = 1_000_000
+    day = health.SECONDS_PER_DAY
+    timestamps = [origin, origin + day, origin + 7 * day, origin + 20 * day]
+
+    result = health.bucket_index(timestamps, 7, origin)
+
+    assert list(result) == [0, 0, 1, 2]
+
+
+def test_bucket_index_is_independent_of_the_frame_order():
+    origin = 500
+    day = health.SECONDS_PER_DAY
+    forward = health.bucket_index([origin, origin + 8 * day], 7, origin)
+    backward = health.bucket_index([origin + 8 * day, origin], 7, origin)
+
+    assert list(forward) == list(reversed(list(backward)))
