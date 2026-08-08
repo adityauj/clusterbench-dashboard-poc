@@ -2,8 +2,9 @@
 
 A Streamlit dashboard for reading HPC benchmark regression data: pick a partition, a benchmark and a date range, and see how performance, power and thermals are distributed — with the median, the spread around it, and the density of each region of the distribution.
 
-Proof of concept. Six pages:
+Proof of concept. Seven pages:
 
+- **Health** — the nodes of one partition and benchmark ranked by how far they sit from their peers, one signed *z* per metric, so a row names the likely cause. The list to start from.
 - **Histograms** — distributions across a whole selection, one or several `(partition, benchmark)` groups overlaid.
 - **Node** — one node's runs over time, with that node's distribution beside each timeline.
 - **Correlation** — Pearson *r* between every pair of metrics as a heatmap, plus a scatter panel per pair with both axes rescaled to 0–1. The only page that reads `uptime_seconds`.
@@ -68,7 +69,7 @@ These are not obvious from the schema and each one is load-bearing. Counts quote
 
 ## Reading the charts
 
-Filters sit in one row at the top of the page, and each page declares which of them it wants: Histograms takes Partition and Benchmark as multi-selects; Node takes Partition, Node and Benchmark one at a time, plus a `Median across GPUs` toggle; Timeline and Interconnect add a `Top X` count; Powercap adds a `Power cap (W)` multi-select. Nothing queries until that page's required filters are all set.
+Filters sit in one row at the top of the page, and each page declares which of them it wants: Histograms takes Partition and Benchmark as multi-selects; Node takes Partition, Node and Benchmark one at a time, plus a `Median across GPUs` toggle; Timeline, Interconnect and Health add a `Top X` count; Powercap adds a `Power cap (W)` multi-select; Health adds a `Cohort` radio choosing which window its peers are drawn from. Nothing queries until that page's required filters are all set.
 
 **The Node box holds every node and filters as you type** — there is no separate search field. Streamlit's own selectbox and multiselect already narrow their options as you type, so the extra text input was filtering a list the widget could filter itself. It existed only to serve a 50-option render cap, and the cap existed only to keep the list short enough for the box; removing both together is what makes every node reachable. The largest list today is 991 options.
 
@@ -152,6 +153,22 @@ The rows whose `node_name` names two nodes. The page never mentions a benchmark 
 
 Both rank by **distance from the selection median**, not "worst first". The metric list has no shared polarity — a low `benchmark_score` is bad, a low `temperature_c` is not — so distance is the only metric-agnostic ordering, and it surfaces both an unusually slow link and an unusually fast one. Each bar carries the **signed** deviation, so direction is on screen even though the sort ignores it.
 
+### Health
+
+The one page whose output is a worklist rather than a chart: the nodes of one partition and benchmark ranked by how far they sit from their peers, with one signed **z** per metric beside each. Reading across a row is the point — a low score with a low frequency and a high temperature is thermal throttling, and a low score at normal frequency and temperature is not, which points at memory, interconnect or silicon instead. Every other page is a drill-down; this is the list to drill down from.
+
+**Peer-relative, because absolute is meaningless here.** `benchmark_score` has no common scale across benchmarks and no fixed "good" value within one. A node is slow only next to the nodes beside it running the same thing. Normalising against that cohort also disposes of two confounds for free: fleet-wide drift over the 350 days of data and the daily temperature cycle both move a whole cohort together, so they cancel rather than needing to be modelled.
+
+**Both the center and the scale are between-node quantities** over the peer node medians — the median, and 1.4826 × their MAD. The question is whether a node is unusual *among nodes*, so the yardstick is how far apart nodes sit. An earlier version scaled by *within*-node run-to-run noise instead, which is a different and much smaller quantity: `multinode`/`HPL` node `f0240` read 61.15 °C against 455 peers spanning 50.71–60.48 — the hottest, but inside the peer range — and scored **z = 118**. Against how far apart the 455 nodes sit it scores 5–6. That version also could not score most runs at all: 92% of `h100` nodes have exactly one run inside a 7-day bucket, so almost no peer had a run-to-run spread to contribute.
+
+Every cohort statistic takes **one contribution per peer node, not per row**, and leaves the scored node out of both halves. Run counts inside a cohort are usually within a factor of two, but on `spr2tb` one node held 2,429 runs against a cohort median of 15 on 2026-08-08 — pooling rows would let it define the center the other fourteen are judged against. Leave-one-out matters on the MAD as much as the center: an outlier left in inflates the spread it is then measured against, which is how it hides.
+
+**Two cohort windows, and neither is the right one.** *Pooled* compares against every run in the date range, so fleet drift and daily swings are inside the comparison. *Bucketed* compares a run only against runs from around the same time, which cancels both — but then a regression affecting every node at once leaves nobody standing out, which is Timeline's question, not this page's. Bucketed starts at 7 days and widens through 30 and 90 to the whole range until a window holds `MIN_PEERS` peers; the **Window** column reports the width each row actually got, so a partition too sparse for weekly cohorts says so rather than pretending.
+
+**`Recent` and `Span` describe the rank-by metric only.** Five persistence counts per row would be noise. `Recent` is how many of a node's last ten runs crossed the threshold, counted on the metric the table is ranked by, and the threshold respects direction — a low score flags, a low temperature does not, and power flags either way since neither direction is a fault on its own. `Span` prints the dates those ten runs cover, because at some partitions' cadence a node's last ten runs stretch back nine months, and 9/10 means something very different over a week than over that.
+
+**A partition with fewer than eight peers is not scored, and says so.** `singlenode` has three nodes and always reads "insufficient peers". Peer-relative health is not defined for a handful of machines, and printing a number computed from two neighbours would be worse than printing none. A cohort whose peers all read the same value reads "no spread" instead — a different sentence, kept distinct so a thin partition cannot be mistaken for a uniform one.
+
 ## Architecture
 
 ```
@@ -168,8 +185,13 @@ stats.py                median, range, fluctuation %, Pearson r and its fitted
                         line, the two ranking helpers, and the caption
                         disclosing missing readings; pure — no Streamlit,
                         Plotly or DB
+health.py               peer-relative scoring: the GPU collapse, the cohort
+                        center and scale, time bucketing, per-run z,
+                        persistence and the assembled node table; pure, in the
+                        manner of stats.py
 charts.py               Plotly figures; numpy binning, viridis, median lines, annotations
 views/
+  health.py             nodes ranked against their peers, one z per metric
   histograms.py         distributions across a selection
   node.py               one node over time, timeline + histogram per metric
   correlation.py        metric-vs-metric heatmap and scatter panels
@@ -202,7 +224,7 @@ Two deliberate constraints:
 ## Tests
 
 ```bash
-make test        # 384 tests
+make test        # 445 tests
 make check       # byte-compile every source file
 make all         # check, then test
 make smoke       # boot the server and verify a browser-style (gzip) request
@@ -210,9 +232,9 @@ make smoke       # boot the server and verify a browser-style (gzip) request
 
 Three layers:
 
-- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_pairs.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, and the filter spec by writing `st.session_state` directly.
+- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_pairs.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`, `tests/test_health.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, the filter spec by writing `st.session_state` directly, and the health statistics against hand-built frames. Three of those statistics exist twice — a readable singular form and a batched one the page actually calls, since the singular forms took 51.5 s on `multinode` where the batched take 3.6 s — and each batched form is pinned against its counterpart by a test, because they exist only for speed and must never disagree.
 - **Query tests** — `tests/test_db.py`, against a temp-file fixture database, including a concurrency regression test and timezone-stability tests that run the same query under three `TZ` values. The fixture carries a row of every cap shape, including the only one where the two cap columns disagree — without it the `cpu_power_cap` half of the no-cap predicate could be deleted with the suite still green.
-- **Page tests** — one per page (`tests/test_histograms_app.py`, `test_node_app.py`, `test_correlation_app.py`, `test_timeline_app.py`, `test_powercap_app.py`, `test_interconnect_app.py`), plus `tests/test_filters_error_handling.py` and `tests/test_app.py`, driving the real page script (or, for the last, `app.py`'s `st.navigation` router) through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate. `tests/figures.py` decodes the base64 arrays Plotly 6 serialises numpy-backed traces into — a test that forgets will not error, it will quietly compare two dicts and pass. `tests/dbshapes.py` holds the shared fixture-finding, and draws the line these suites depend on: an empty option list is the cap-predicate regression and fails loudly, while "no selection of this shape exists" is a plausible dataset and may skip.
+- **Page tests** — one per page (`tests/test_histograms_app.py`, `test_node_app.py`, `test_correlation_app.py`, `test_timeline_app.py`, `test_powercap_app.py`, `test_interconnect_app.py`, `test_health_app.py`), plus `tests/test_filters_error_handling.py` and `tests/test_app.py`, driving the real page script (or, for the last, `app.py`'s `st.navigation` router) through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate. `tests/figures.py` decodes the base64 arrays Plotly 6 serialises numpy-backed traces into — a test that forgets will not error, it will quietly compare two dicts and pass. `tests/dbshapes.py` holds the shared fixture-finding, and draws the line these suites depend on: an empty option list is the cap-predicate regression and fails loudly, while "no selection of this shape exists" is a plausible dataset and may skip.
 
 One trap worth knowing before writing another page test: `.select()` / `.set_value()` on a value that is not in a widget's options is a **silent no-op in `AppTest`, not an error**. A test can therefore pass or fail for a reason that never raises. Pin the selection (`assert at.selectbox(key=…).value == expected`) before asserting anything that depends on it.
 
