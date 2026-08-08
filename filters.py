@@ -5,6 +5,7 @@ import duckdb
 import streamlit as st
 
 import db
+import health
 
 PARTITION_KEY = "filter_partitions"
 BENCHMARK_KEY = "filter_benchmarks"
@@ -15,6 +16,7 @@ GPU_MEDIAN_KEY = "filter_gpu_median"
 POWER_CAP_KEY = "filter_power_caps"
 TOP_X_KEY = "filter_top_x"
 SHOW_ZEROS_KEY = "filter_show_zeros"
+COHORT_KEY = "filter_cohort"
 
 # How many nodes or links a ranking chart shows. Ten fits on screen beside a
 # timeline; the ceiling exists so a partition with a thousand nodes cannot be
@@ -55,10 +57,11 @@ class Spec:
     benchmark: a second pair-reporting benchmark appears there on its own, and
     a partition that never ran one never appears at all.
 
-    top_x adds the "Top X" count the ranking pages need, and zero_toggle the
-    "Show zeros" switch. Both are plain values with defaults, so unlike the
-    other widgets neither is ever absent from a selection and neither belongs
-    in `required`.
+    top_x adds the "Top X" count the ranking pages need, zero_toggle the
+    "Show zeros" switch, and cohort_toggle the Health page's choice of which
+    window a node's peers are drawn from. All three are plain values with
+    defaults, so unlike the other widgets none is ever absent from a selection
+    and none belongs in `required`.
 
     The session-state keys are module constants shared by every page, so a
     Partition chosen on one page survives a switch to another, and one page
@@ -75,6 +78,7 @@ class Spec:
     top_x: bool = False
     pairs_only: bool = False
     zero_toggle: bool = False
+    cohort_toggle: bool = False
     required: tuple = ()
 
 
@@ -249,6 +253,16 @@ def get_selection(spec):
             bool(st.session_state.get(SHOW_ZEROS_KEY, SHOW_ZEROS_DEFAULT))
             if spec.zero_toggle else True
         ),
+        # None for a page that never declared the radio, so the shared key
+        # cannot leak a cohort mode into a page that has no cohort to choose.
+        # A page that did declare it falls back to the widget's own default
+        # rather than to None, exactly as top_x does, because get_selection
+        # runs on the first script run too -- before the radio has rendered
+        # once and written itself into session state.
+        "cohort": (
+            st.session_state.get(COHORT_KEY, health.POOLED)
+            if spec.cohort_toggle else None
+        ),
     }
 
 
@@ -372,6 +386,8 @@ def _slots(spec, options):
         slots.append("gpu_median")
     if spec.zero_toggle:
         slots.append("show_zeros")
+    if spec.cohort_toggle:
+        slots.append("cohort")
     slots.append("refresh")
     return slots
 
@@ -431,6 +447,23 @@ def _render_slot(name, spec, options):
                 "A zero means no reading was reported. Turning this off "
                 "removes those rows from the charts. The statistics exclude "
                 "them either way."
+            ),
+        )
+    elif name == "cohort":
+        # Horizontal so it occupies one filter-bar slot like every other
+        # widget, rather than stacking two rows and leaving the bar ragged.
+        # The help text names what each mode cannot see, because that is the
+        # part a reader cannot infer from the label: neither mode is the
+        # correct one, they answer different questions.
+        st.radio(
+            "Cohort", health.COHORT_MODES, horizontal=True, key=COHORT_KEY,
+            help=(
+                "Which peers a node is compared against. Pooled uses every "
+                "run in the date range, so fleet-wide drift and daily "
+                "temperature swings are inside the comparison. Bucketed "
+                "compares a run only with runs from around the same time, "
+                "which cancels both — but then a regression affecting every "
+                "node at once leaves nobody standing out."
             ),
         )
     elif name == "refresh":

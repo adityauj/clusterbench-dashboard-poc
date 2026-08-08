@@ -8,6 +8,7 @@ import pytest
 import streamlit as st
 
 import filters
+import health
 
 
 @pytest.fixture(autouse=True)
@@ -315,3 +316,34 @@ def test_a_page_without_the_zero_toggle_always_shows_zeros():
 
 def test_the_zero_toggle_is_never_required():
     assert "show_zeros" not in filters.KEYS
+
+
+# --- the cohort radio ---
+
+
+COHORT = filters.Spec(
+    partition="single", benchmark="single", dates=True, cohort_toggle=True,
+    required=("partition", "benchmark"),
+)
+
+
+def test_the_cohort_falls_back_to_pooled_before_the_widget_is_drawn():
+    """get_selection runs on the first script run too, before the radio has
+    rendered once and written its value into session state."""
+    assert filters.get_selection(COHORT)["cohort"] == health.POOLED
+
+
+def test_the_cohort_is_read_once_the_radio_holds_a_value():
+    st.session_state[filters.COHORT_KEY] = health.BUCKETED
+    assert filters.get_selection(COHORT)["cohort"] == health.BUCKETED
+
+
+def test_a_page_without_the_cohort_radio_reads_none():
+    """The session-state keys are shared, so a page with no cohort to choose
+    must not inherit whatever the Health page left behind."""
+    st.session_state[filters.COHORT_KEY] = health.BUCKETED
+    assert filters.get_selection(MULTI)["cohort"] is None
+
+
+def test_the_cohort_is_never_required_because_it_always_has_a_value():
+    assert "cohort" not in filters.KEYS
