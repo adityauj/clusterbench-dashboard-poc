@@ -456,3 +456,57 @@ def test_recent_windows_matches_recent_for_every_node():
         assert list(windows[node]["epoch_timestamp"]) == list(
             expected["epoch_timestamp"]
         )
+
+
+def gpu_rows(records):
+    return pd.DataFrame.from_records(
+        records,
+        columns=["node_name", "epoch_timestamp", "gpu_id", "benchmark_score"],
+    )
+
+
+def test_worst_gpu_names_the_gpu_furthest_from_its_own_node():
+    frame = gpu_rows([
+        ("n1", 100, "0", 100.0),
+        ("n1", 100, "1", 100.0),
+        ("n1", 100, "2", 100.0),
+        ("n1", 100, "3", 60.0),
+    ])
+
+    result = health.worst_gpu(frame, "n1", "benchmark_score")
+
+    assert result["gpu_id"] == "3"
+    assert result["deviation"] == pytest.approx(-40.0)
+
+
+def test_worst_gpu_ignores_other_nodes():
+    frame = gpu_rows([
+        ("n1", 100, "0", 100.0),
+        ("n1", 100, "1", 100.0),
+        ("n2", 100, "0", 1.0),
+        ("n2", 100, "1", 500.0),
+    ])
+
+    result = health.worst_gpu(frame, "n1", "benchmark_score")
+
+    assert result["deviation"] == pytest.approx(0.0)
+
+
+def test_worst_gpu_is_none_for_a_benchmark_with_no_gpu_ids():
+    # CPU benchmarks store an empty string, not NULL. That emptiness is how
+    # the page knows there are no per-GPU rows to compare.
+    frame = gpu_rows([
+        ("n1", 100, "", 100.0),
+        ("n1", 200, "", 110.0),
+    ])
+
+    assert health.worst_gpu(frame, "n1", "benchmark_score") is None
+
+
+def test_worst_gpu_is_none_when_only_one_gpu_reported():
+    frame = gpu_rows([
+        ("n1", 100, "0", 100.0),
+        ("n1", 100, "1", 0.0),
+    ])
+
+    assert health.worst_gpu(frame, "n1", "benchmark_score") is None

@@ -360,3 +360,34 @@ def persistence(scored, node, metric_column):
     A node with three runs reads 1/3, not 1/10.
     """
     return _persistence_from(recent(scored, node), metric_column)
+
+
+def worst_gpu(frame, node, metric_column):
+    """The GPU furthest from its own node's median, and by how much.
+
+    Deviation is WITHIN the node, not against the cohort: the question this
+    answers is "is one of this node's GPUs dragging the rest", which is a
+    comparison against its siblings. A node's cohort z already says how the
+    node compares to its peers.
+
+    None when the benchmark reports no GPU ids at all -- CPU benchmarks store
+    an empty string rather than NULL, and that emptiness is the signal, not a
+    naming convention like "GPU_*" that would be one more thing to keep in
+    step as benchmarks are added. Also None with fewer than two reporting
+    GPUs, where "furthest from the median" is either undefined or trivially
+    zero.
+    """
+    mine = frame[frame["node_name"] == node].dropna(subset=[metric_column])
+    mine = mine[(mine["gpu_id"].notna()) & (mine["gpu_id"] != "")]
+    mine = mine[mine[metric_column] != 0]
+    if mine.empty:
+        return None
+
+    per_gpu = mine.groupby("gpu_id", sort=True)[metric_column].median()
+    if per_gpu.size < 2:
+        return None
+
+    node_median = float(per_gpu.median())
+    deviations = per_gpu - node_median
+    gpu_id = deviations.abs().idxmax()
+    return {"gpu_id": str(gpu_id), "deviation": float(deviations.loc[gpu_id])}
