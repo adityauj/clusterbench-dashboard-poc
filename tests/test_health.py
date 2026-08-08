@@ -86,19 +86,23 @@ def run_rows(records):
 
 
 def evenly_spread_nodes(count, value, spread, start=1000):
-    """`count` nodes, each with two runs `spread` apart, centred on `value`.
+    """`count` nodes sitting `spread` apart, centred on `value`, two runs each.
 
-    Two runs per node is the minimum that gives every node a within-node MAD,
-    which is what the scale is built from.
+    Symmetric about `value`, so the cohort median is exactly `value` whichever
+    node is left out. The two runs per node are identical: run-to-run noise is
+    not what the scale measures, and giving it a value here would suggest it
+    was.
     """
+    middle = (count - 1) / 2.0
     records = []
     for i in range(count):
-        records.append((f"peer{i:02d}", start, value - spread))
-        records.append((f"peer{i:02d}", start + 1, value + spread))
+        position = value + (i - middle) * spread
+        records.append((f"peer{i:02d}", start, position))
+        records.append((f"peer{i:02d}", start + 1, position))
     return run_rows(records)
 
 
-def test_per_node_stats_reports_one_entry_per_node_with_median_and_mad():
+def test_per_node_stats_reports_one_median_per_node():
     frame = run_rows([
         ("n1", 1, 10.0), ("n1", 2, 20.0), ("n1", 3, 30.0),
         ("n2", 1, 5.0),
@@ -106,14 +110,10 @@ def test_per_node_stats_reports_one_entry_per_node_with_median_and_mad():
 
     table = health.per_node_stats(frame)
 
-    assert [entry["node_name"] for entry in table] == ["n1", "n2"]
-    assert table[0]["median"] == 20.0
-    assert table[0]["mad"] == 10.0
-    assert table[0]["count"] == 3
-    # One run gives a position but not a spread.
-    assert table[1]["median"] == 5.0
-    assert table[1]["mad"] is None
-    assert table[1]["count"] == 1
+    assert table == [
+        {"node_name": "n1", "median": 20.0},
+        {"node_name": "n2", "median": 5.0},
+    ]
 
 
 def test_cohort_stats_excludes_the_node_being_scored():
@@ -149,18 +149,49 @@ def test_cohort_stats_weights_every_peer_node_equally():
     assert result["center"] == 100.0
 
 
-def test_cohort_scale_comes_from_within_node_spread_not_between_node_spread():
-    # Two cohorts with identical node medians but different run-to-run spread
-    # must produce different scales. Dividing a single run by the spread of
-    # peer node medians would make these identical, and inflate every z.
-    tight = evenly_spread_nodes(9, value=100.0, spread=1.0)
-    loose = evenly_spread_nodes(9, value=100.0, spread=10.0)
+def spread_out_nodes(count, value, apart):
+    """`count` nodes sitting `apart` from each other, centred on `value`.
+
+    One run each: the scale is between-node, so a node needs only a position.
+    """
+    middle = (count - 1) / 2.0
+    return run_rows([
+        (f"peer{i:02d}", 1000, value + (i - middle) * apart)
+        for i in range(count)
+    ])
+
+
+def test_cohort_scale_comes_from_how_far_apart_the_peer_nodes_sit():
+    # Two cohorts on the same center, one ten times as spread out. The scale
+    # must follow the spread between nodes, because "is this node unusual among
+    # nodes" is the question the page asks.
+    tight = spread_out_nodes(9, value=100.0, apart=1.0)
+    loose = spread_out_nodes(9, value=100.0, apart=10.0)
 
     tight_stats = health.cohort_stats(health.per_node_stats(tight), "scored")
     loose_stats = health.cohort_stats(health.per_node_stats(loose), "scored")
 
     assert tight_stats["center"] == loose_stats["center"] == 100.0
     assert loose_stats["scale"] == pytest.approx(10 * tight_stats["scale"])
+
+
+def test_run_to_run_noise_does_not_set_the_scale():
+    # The refuted design divided by this instead. Two cohorts whose nodes sit
+    # in the same places, one measured far more noisily: same scale, because
+    # the nodes are equally far apart either way.
+    steady = spread_out_nodes(9, value=100.0, apart=2.0)
+    noisy = pd.concat([
+        steady,
+        run_rows([
+            (f"peer{i:02d}", 1001, steady["value"].iloc[i] + jitter)
+            for i in range(9) for jitter in (-5.0, 5.0)
+        ]),
+    ], ignore_index=True)
+
+    steady_stats = health.cohort_stats(health.per_node_stats(steady), "scored")
+    noisy_stats = health.cohort_stats(health.per_node_stats(noisy), "scored")
+
+    assert noisy_stats["scale"] == pytest.approx(steady_stats["scale"])
 
 
 def test_cohort_stats_reports_insufficient_peers_below_the_minimum():
@@ -173,7 +204,10 @@ def test_cohort_stats_reports_insufficient_peers_below_the_minimum():
     assert result["peers"] == health.MIN_PEERS - 1
 
 
-def test_a_one_run_peer_moves_the_center_but_not_the_scale():
+def test_a_peer_that_ran_once_still_counts_as_a_peer():
+    # The scale is a between-node quantity, so a peer needs only a position,
+    # not a spread of its own. Under the earlier within-node scale this node
+    # counted toward the center and not the scale; now there is one count.
     frame = evenly_spread_nodes(health.MIN_PEERS, value=100.0, spread=2.0)
     frame = pd.concat(
         [frame, run_rows([("lonely", 9999, 100.0)])], ignore_index=True
@@ -182,13 +216,12 @@ def test_a_one_run_peer_moves_the_center_but_not_the_scale():
     result = health.cohort_stats(health.per_node_stats(frame), "scored")
 
     assert result["peers"] == health.MIN_PEERS + 1
-    assert result["scale_peers"] == health.MIN_PEERS
+    assert result["scale"] is not None
 
 
-def test_cohort_scale_is_none_when_every_peer_is_identical():
-    # Reachable today: temperature_c reads 0 on roughly half of baseline rows
-    # and whole combinations read all-zero, so a cohort with no spread at all
-    # is a populated case. It must not divide by zero or return inf.
+def test_cohort_scale_is_none_when_every_peer_reads_the_same_value():
+    # Reachable today: temperature_c reads 0 on roughly half of baseline rows.
+    # It must not divide by zero or return inf.
     records = []
     for i in range(health.MIN_PEERS):
         records.append((f"peer{i}", 1000, 42.0))
@@ -202,7 +235,11 @@ def test_cohort_scale_is_none_when_every_peer_is_identical():
     assert result["scale"] is None
 
 
-def test_cohort_scale_is_none_when_no_peer_has_two_runs():
+def test_a_cohort_where_no_peer_ran_twice_still_has_a_scale():
+    # The condition measured on h100/GPU_DGEMM: 92% of nodes have exactly one
+    # run inside a 7-day bucket. Under the earlier within-node scale that left
+    # nothing to divide by and two thirds of runs went unscored; nodes still
+    # differ from each other, which is the spread this page is asking about.
     records = [(f"peer{i}", 1000, float(i)) for i in range(health.MIN_PEERS)]
 
     result = health.cohort_stats(
@@ -210,8 +247,40 @@ def test_cohort_scale_is_none_when_no_peer_has_two_runs():
     )
 
     assert result["center"] is not None
-    assert result["scale"] is None
-    assert result["scale_peers"] == 0
+    assert result["scale"] is not None
+
+
+def test_a_uniform_cohort_reports_no_spread_rather_than_widening_to_find_one():
+    # Widening must not manufacture a spread that is not there, and "every
+    # neighbour reads the same" is a real finding about that neighbourhood.
+    day = health.SECONDS_PER_DAY
+    records = []
+    for i in range(health.MIN_PEERS + 2):
+        for week in range(4):
+            records.append((f"peer{i}", week * 7 * day + i, 100.0))
+
+    scored = health.score_runs(run_rows(records), health.BUCKETED)
+
+    assert scored["z"].isna().all()
+    assert (scored["peers"] >= health.MIN_PEERS).all()
+    assert set(scored["width_days"]) == {health.BUCKET_WIDTHS_DAYS[0]}
+
+
+def test_an_outliers_own_deviation_does_not_inflate_the_scale_it_faces():
+    # Leave-one-out on the MAD as well as the center. A cohort of near-identical
+    # peers plus one wild node: judged for the wild node, the scale must come
+    # from how tightly the others sit, not be widened by its own distance.
+    records = [(f"peer{i}", 1000, 100.0 + i * 0.1)
+               for i in range(health.MIN_PEERS + 1)]
+    records.append(("wild", 1000, 10_000.0))
+    table = health.per_node_stats(run_rows(records))
+
+    for_wild = health.cohort_stats(table, "wild")
+    for_peer = health.cohort_stats(table, "peer00")
+
+    # The wild node's own distance is in every other node's cohort, so their
+    # scale is the inflated one; its own is not.
+    assert for_wild["scale"] < for_peer["scale"]
 
 
 def test_all_cohort_stats_matches_cohort_stats_for_every_node():
@@ -312,13 +381,13 @@ def test_pooled_mode_reports_the_whole_range_as_the_width():
 
 
 def test_bucketed_mode_scores_within_the_narrowest_window_that_has_peers():
-    # Every node runs twice inside one day, so the 7-day bucket already holds
+    # Every node runs inside one day, so the 7-day bucket already holds
     # MIN_PEERS peers and no widening is needed.
     day = health.SECONDS_PER_DAY
-    records = []
-    for i in range(health.MIN_PEERS + 1):
-        records.append((f"peer{i}", day, 100.0 - 2.0))
-        records.append((f"peer{i}", day + 1, 100.0 + 2.0))
+    records = [
+        (f"peer{i}", day + i, 100.0 + i)
+        for i in range(health.MIN_PEERS + 1)
+    ]
 
     scored = health.score_runs(run_rows(records), health.BUCKETED)
 
@@ -331,11 +400,10 @@ def test_bucketed_mode_widens_when_a_bucket_is_too_thin():
     # every run must fall through to a wider window. spr1tb's 46 nodes at ~14
     # runs each over 350 days is this shape.
     day = health.SECONDS_PER_DAY
-    records = []
-    for i in range(health.MIN_PEERS + 1):
-        base = i * 7 * day
-        records.append((f"peer{i}", base, 100.0 - 2.0))
-        records.append((f"peer{i}", base + 1, 100.0 + 2.0))
+    records = [
+        (f"peer{i}", i * 7 * day, 100.0 + i)
+        for i in range(health.MIN_PEERS + 1)
+    ]
 
     scored = health.score_runs(run_rows(records), health.BUCKETED)
 
@@ -347,11 +415,10 @@ def test_bucketed_mode_falls_back_to_the_whole_range_when_no_width_works():
     # Nodes spread far enough apart that even the widest bucket is one node.
     day = health.SECONDS_PER_DAY
     widest = health.BUCKET_WIDTHS_DAYS[-1]
-    records = []
-    for i in range(health.MIN_PEERS + 1):
-        base = i * (widest + 1) * day
-        records.append((f"peer{i}", base, 100.0 - 2.0))
-        records.append((f"peer{i}", base + 1, 100.0 + 2.0))
+    records = [
+        (f"peer{i}", i * (widest + 1) * day, 100.0 + i)
+        for i in range(health.MIN_PEERS + 1)
+    ]
 
     scored = health.score_runs(run_rows(records), health.BUCKETED)
 
@@ -402,7 +469,6 @@ def scored_rows(records):
         [health.WHOLE_RANGE] * len(frame), index=frame.index, dtype="object"
     )
     frame["peers"] = health.MIN_PEERS
-    frame["scale_peers"] = health.MIN_PEERS
     return frame
 
 
@@ -583,28 +649,25 @@ def test_node_table_has_one_row_per_node_and_a_z_column_per_metric():
 
 
 def test_node_table_sorts_the_worst_node_first_for_a_lower_is_worse_metric():
-    values = {f"peer{i:02d}": 100.0 for i in range(health.MIN_PEERS + 1)}
-    # Give the peers some within-node spread so the scale is defined.
-    frame = full_rows(values)
-    frame.loc[frame["epoch_timestamp"] == 1000, "benchmark_score"] = 98.0
-    frame.loc[frame["epoch_timestamp"] == 1002, "benchmark_score"] = 102.0
-    slow = full_rows({"slow": 10.0})
-    frame = pd.concat([frame, slow], ignore_index=True)
+    # Peers sit a little apart from each other, which is the spread the scale
+    # is taken from, and one node sits far below all of them.
+    values = {f"peer{i:02d}": 100.0 + i for i in range(health.MIN_PEERS + 1)}
+    values["slow"] = 10.0
 
-    table, _ = health.node_table(frame, health.POOLED, "benchmark_score")
+    table, _ = health.node_table(
+        full_rows(values), health.POOLED, "benchmark_score"
+    )
 
     assert table["node_name"].iloc[0] == "slow"
 
 
 def test_node_table_sorts_the_hottest_node_first_for_a_higher_is_worse_metric():
-    values = {f"peer{i:02d}": 50.0 for i in range(health.MIN_PEERS + 1)}
-    frame = full_rows(values)
-    frame.loc[frame["epoch_timestamp"] == 1000, "temperature_c"] = 49.0
-    frame.loc[frame["epoch_timestamp"] == 1002, "temperature_c"] = 51.0
-    hot = full_rows({"hot": 90.0})
-    frame = pd.concat([frame, hot], ignore_index=True)
+    values = {f"peer{i:02d}": 50.0 + i for i in range(health.MIN_PEERS + 1)}
+    values["hot"] = 90.0
 
-    table, _ = health.node_table(frame, health.POOLED, "temperature_c")
+    table, _ = health.node_table(
+        full_rows(values), health.POOLED, "temperature_c"
+    )
 
     assert table["node_name"].iloc[0] == "hot"
 

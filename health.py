@@ -103,84 +103,78 @@ def runs(frame, metric_column):
     return collapsed
 
 
-def _mad(values):
-    """Median absolute deviation, unscaled. None below two values.
-
-    One value has a deviation of exactly zero from itself, which is not "this
-    node is perfectly steady" but "this node was never measured twice" -- the
-    same distinction stats.MIN_RANK_SAMPLES exists for. Returning None keeps
-    such a node out of the scale estimate while leaving it in the center.
-    """
-    if values.size < 2:
-        return None
-    return float(np.median(np.abs(values - np.median(values))))
-
-
 def per_node_stats(run_frame):
-    """Each node's own median and MAD across its runs, sorted by node name.
+    """Each node's median across its runs, sorted by node name.
+
+    One value per node, which is what makes every cohort statistic below
+    node-balanced. Run counts inside one (partition, benchmark) are usually
+    within a factor of two of each other, but not always: on 2026-08-08 spr2tb
+    held a node with 2,429 runs against a cohort median of 15. Pooling rows
+    would let that one node define the center the other fourteen are judged
+    against.
 
     Computed once for the whole window and reused by every node's cohort:
     leave-one-out is then dropping one entry from this table rather than
     regrouping the frame once per node. With 993 nodes in the multinode
     partition the difference is a thousand groupbys against one.
     """
-    table = []
-    for name, values in run_frame.groupby("node_name", sort=True)["value"]:
-        array = np.asarray(values, dtype="float64")
-        table.append({
-            "node_name": name,
-            "median": float(np.median(array)),
-            "mad": _mad(array),
-            "count": int(array.size),
-        })
-    return table
+    return [
+        {"node_name": name, "median": float(np.median(
+            np.asarray(values, dtype="float64")
+        ))}
+        for name, values in run_frame.groupby("node_name", sort=True)["value"]
+    ]
 
 
 def cohort_stats(per_node, exclude_node):
-    """Where one node's peers sit, and how much a peer's runs normally move.
+    """Where one node's peers sit, and how far apart they are from each other.
 
-    The center is a BETWEEN-node quantity: the median over peer nodes of each
-    peer's own median. The scale is a WITHIN-node one: MAD_SCALE times the
-    median over peer nodes of each peer's own MAD across its runs. That
-    asymmetry is deliberate and two properties of this data force it.
+    Both halves are BETWEEN-node quantities over the peer node medians: the
+    center is their median, the scale MAD_SCALE times their MAD. The question
+    the page asks is whether this node is unusual AMONG NODES, so the yardstick
+    has to be how much nodes differ from each other.
 
-    A run must be scaled by run-level spread. The value being scored is one
-    run; dividing it by the spread of peer node MEDIANS would divide run-level
-    noise by a systematically smaller quantity and inflate every z on the page.
+    An earlier version drew the scale from WITHIN-node spread instead -- the
+    median over peers of each peer's own run-to-run MAD -- reasoning that a
+    single run must be scaled by run-level noise, and that between-node spread
+    would collapse on homogeneous hardware. Measuring against results.db on
+    2026-08-08 refuted both halves:
 
-    Between-node spread also collapses on homogeneous hardware. A partition of
-    identically-configured nodes has nearly identical node medians, so their
-    MAD approaches zero and every trivial deviation reads as an enormous z. It
-    is exactly zero whenever a metric reads all-zero, which happens here.
-    Within-node run spread has neither failure mode: it is bounded below by
-    real measurement noise.
+    - Run-level noise is the wrong yardstick, and much smaller. multinode/HPL
+      node f0240 read 61.15 C against 455 peers spanning 50.71 to 60.48 with a
+      median of 53.7 -- the hottest node, but inside the peer range. Divided by
+      the run-to-run noise of the 20 peers that happened to run twice that
+      week, it scored z = 118. Divided by how much the 455 nodes differ from
+      each other, it scores single digits, which is what it is.
+    - Between-node spread does not collapse here. Across four partitions and
+      every metric, it was zero only where the within-node figure was also
+      zero. The all-zero metric columns that motivated the worry never reach
+      this function at all: runs() drops zero readings, so an all-zero metric
+      arrives as an empty frame.
 
-    Both halves take one contribution per peer node rather than per peer row.
-    On 2026-08-08 spr2tb held a node with 2,429 runs against a cohort median of
-    15; pooling rows would let that one node define the center the other
-    fourteen are judged against.
+    Leave-one-out on both halves: a node compared against a cohort containing
+    itself is pulled toward its own value, and its own deviation inflates the
+    MAD it is then judged against -- which is how an outlier hides itself.
 
-    Returns center, scale, and the two contributor counts. center is None below
-    MIN_PEERS peers. scale is None when no peer has two runs, or when every
-    peer's runs are identical -- either way there is no spread to divide by,
-    and the page renders "no spread" rather than inf.
+    Returns center, scale and the peer count. center is None below MIN_PEERS
+    peers. scale is None when every peer reads the same value, which is a real
+    state here rather than a defensive one -- the page renders "no spread"
+    rather than inf.
     """
-    peers = [entry for entry in per_node if entry["node_name"] != exclude_node]
-    medians = [entry["median"] for entry in peers]
-    mads = [entry["mad"] for entry in peers if entry["mad"] is not None]
+    peers = np.array(
+        [entry["median"] for entry in per_node
+         if entry["node_name"] != exclude_node],
+        dtype="float64",
+    )
+    if peers.size < MIN_PEERS:
+        return {"center": None, "scale": None, "peers": int(peers.size)}
 
-    if len(medians) < MIN_PEERS:
-        return {
-            "center": None, "scale": None,
-            "peers": len(medians), "scale_peers": len(mads),
-        }
-
-    scale = MAD_SCALE * float(np.median(mads)) if mads else 0.0
+    center = float(np.median(peers))
+    scale = MAD_SCALE * float(np.median(np.abs(peers - center)))
     return {
-        "center": float(np.median(medians)),
+        "center": center,
         "scale": scale if scale > 0 else None,
-        "peers": len(medians),
-        "scale_peers": len(mads),
+        "peers": int(peers.size),
     }
 
 
@@ -204,22 +198,29 @@ def bucket_index(timestamps, width_days, origin):
     ).astype("int64")
 
 
-def _median_without(sorted_values, position):
-    """Median of an already-sorted array with one element removed.
+def _leave_one_out_median(ordered, positions):
+    """Median of a sorted array with the element at each position removed.
 
-    Indexes around the hole instead of building a shortened array, which is
-    what makes every node's leave-one-out center a constant-time lookup.
+    Indexes around the hole instead of building a shortened array once per
+    position, and does it for every position at once. `positions` is an array
+    of ranks into `ordered`; the result is the array of medians, in the same
+    order.
+
+    Requires at least two elements, which every caller guarantees by way of
+    MIN_PEERS.
     """
-    remaining = sorted_values.size - 1
-    if remaining <= 0:
-        return None
+    remaining = ordered.size - 1
+    positions = np.asarray(positions)
 
     def at(i):
-        return sorted_values[i if i < position else i + 1]
+        # Element i of the shortened array: the hole is at `positions`, so
+        # anything from the hole onward is shifted by one.
+        return np.where(positions > i, ordered[i], ordered[i + 1])
 
+    middle = remaining // 2
     if remaining % 2:
-        return float(at(remaining // 2))
-    return float((at(remaining // 2 - 1) + at(remaining // 2)) / 2.0)
+        return at(middle)
+    return (at(middle - 1) + at(middle)) / 2.0
 
 
 def all_cohort_stats(per_node):
@@ -228,54 +229,55 @@ def all_cohort_stats(per_node):
     cohort_stats answers this for one node in time proportional to the cohort
     size, so calling it once per node is quadratic. Measured before this
     existed: the 991-node multinode partition took 51 seconds in bucketed mode,
-    which is ~50 buckets times 991 nodes times five metrics. Every node's
-    cohort is the same set of peers minus one element, so sorting the medians
-    and the MADs once per window and indexing around the hole gives each node's
-    answer in constant time.
+    which is ~50 buckets times 991 nodes times five metrics.
+
+    Every node's cohort is the same peer set minus one element, and the median
+    of a sorted array with one element removed takes only two or three distinct
+    values across all the elements that could be removed -- it depends on which
+    side of the middle the hole falls, not on where exactly. So the centers come
+    out of one sort, and the MADs out of one more sort per distinct center.
 
     A test pins this against cohort_stats node by node; the two must not drift.
     """
     names = [entry["node_name"] for entry in per_node]
-    medians = np.array(
-        [entry["median"] for entry in per_node], dtype="float64"
-    )
-    order = np.argsort(medians, kind="stable")
-    sorted_medians = medians[order]
-    rank = np.empty(len(names), dtype="int64")
-    rank[order] = np.arange(len(names))
+    values = np.array([entry["median"] for entry in per_node], dtype="float64")
+    peers = values.size - 1
 
-    with_mad = [entry for entry in per_node if entry["mad"] is not None]
-    mads = np.array([entry["mad"] for entry in with_mad], dtype="float64")
-    mad_order = np.argsort(mads, kind="stable")
-    sorted_mads = mads[mad_order]
-    mad_rank = {
-        with_mad[original]["node_name"]: slot
-        for slot, original in enumerate(mad_order)
-    }
+    if peers < MIN_PEERS:
+        return {
+            name: {"center": None, "scale": None, "peers": peers}
+            for name in names
+        }
+
+    order = np.argsort(values, kind="stable")
+    ordered = values[order]
+    rank = np.empty(values.size, dtype="int64")
+    rank[order] = np.arange(values.size)
+
+    by_rank = np.arange(values.size)
+    centers = _leave_one_out_median(ordered, by_rank)
+
+    mads = np.empty(values.size, dtype="float64")
+    for center in np.unique(centers):
+        # Every node whose cohort has this center shares one deviation
+        # ordering, so one sort serves all of them.
+        deviations = np.abs(ordered - center)
+        deviation_order = np.argsort(deviations, kind="stable")
+        deviation_rank = np.empty(values.size, dtype="int64")
+        deviation_rank[deviation_order] = np.arange(values.size)
+
+        holes = np.flatnonzero(centers == center)
+        mads[holes] = _leave_one_out_median(
+            deviations[deviation_order], deviation_rank[holes]
+        )
 
     found = {}
     for i, name in enumerate(names):
-        peers = len(names) - 1
-        scale_peers = len(mads) - (1 if name in mad_rank else 0)
-        if peers < MIN_PEERS:
-            found[name] = {
-                "center": None, "scale": None,
-                "peers": peers, "scale_peers": scale_peers,
-            }
-            continue
-
-        if not scale_peers:
-            scale = 0.0
-        elif name in mad_rank:
-            scale = MAD_SCALE * _median_without(sorted_mads, mad_rank[name])
-        else:
-            scale = MAD_SCALE * float(np.median(sorted_mads))
-
+        scale = MAD_SCALE * float(mads[rank[i]])
         found[name] = {
-            "center": _median_without(sorted_medians, rank[i]),
+            "center": float(centers[rank[i]]),
             "scale": scale if scale > 0 else None,
             "peers": peers,
-            "scale_peers": scale_peers,
         }
     return found
 
@@ -301,15 +303,22 @@ def _apply_cohort(scored, members, per_node, width_days):
     scored.loc[members, "peers"] = nodes.map(
         lambda n: cohorts[n]["peers"]
     ).to_numpy()
-    scored.loc[members, "scale_peers"] = nodes.map(
-        lambda n: cohorts[n]["scale_peers"]
-    ).to_numpy()
 
+    # Widening is driven by peer count alone. A window that reached MIN_PEERS
+    # but whose peers all read the same value is not widened further: that is a
+    # real finding about that neighbourhood, and widening until some spread
+    # appears would report a scale borrowed from a period the run is not in.
+    #
+    # This is only sound because the scale is a between-node quantity. While it
+    # was drawn from within-node run spread, a narrow window could fail to
+    # produce one for a reason that had nothing to do with the neighbourhood --
+    # 92% of h100 nodes have exactly one run inside a 7-day bucket, so no peer
+    # had a spread to report and two thirds of runs went unscored.
     scorable = centers.notna()
     if scorable.any():
         rows = scorable[scorable].index
         scored.loc[rows, "width_days"] = width_days
-        # NaN scale propagates to a NaN z, which is exactly the "no spread"
+        # A NaN scale propagates to a NaN z, which is exactly the "no spread"
         # state -- no branch needed, and none that could disagree with it.
         scored.loc[rows, "z"] = (
             (scored.loc[rows, "value"] - centers[rows]) / scales[rows]
@@ -320,15 +329,14 @@ def _apply_cohort(scored, members, per_node, width_days):
 def score_runs(run_frame, mode):
     """Every run's z, with the window width it was scored in.
 
-    Adds four columns and changes none: z (NaN wherever the cohort could not
-    support the statistic), width_days, peers and scale_peers. The two counts
-    are what let the page say WHY a cell is empty -- too few peers is a
-    different sentence from a cohort with no spread.
+    Adds three columns and changes none: z (NaN wherever the cohort could not
+    support the statistic), width_days and peers. The peer count is what lets
+    the page say WHY a cell is empty -- too few peers is a different sentence
+    from a cohort whose peers all read the same value.
 
-    Widening is driven by peer count alone. A window that reached MIN_PEERS but
-    whose peers happen to have no spread is not widened further: "no spread" is
-    a real finding about that neighbourhood, and widening until some spread
-    appears would report a scale borrowed from a period the run is not in.
+    Widening is driven by whether the window can produce a z at all -- it needs
+    both enough peers for a center and enough repeat-running peers for a scale.
+    See _apply_cohort for why the second half is not optional at narrow widths.
     """
     scored = run_frame.copy()
     scored["z"] = np.nan
@@ -339,7 +347,6 @@ def score_runs(run_frame, mode):
         [WHOLE_RANGE] * len(scored), index=scored.index, dtype="object"
     )
     scored["peers"] = 0
-    scored["scale_peers"] = 0
     if scored.empty:
         return scored
 

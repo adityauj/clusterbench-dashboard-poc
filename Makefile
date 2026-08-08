@@ -7,7 +7,7 @@ PORT ?= 8501
 SOURCES := app.py config.py db.py charts.py filters.py health.py metrics.py pairs.py \
            stats.py \
            views/histograms.py views/node.py views/correlation.py views/timeline.py \
-           views/powercap.py views/interconnect.py
+           views/powercap.py views/interconnect.py views/health.py
 
 SMOKE_PORT ?= 8599
 

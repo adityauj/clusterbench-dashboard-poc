@@ -13,6 +13,7 @@ pg = st.navigation(
         st.Page("views/timeline.py", title="Timeline"),
         st.Page("views/powercap.py", title="Powercap"),
         st.Page("views/interconnect.py", title="Interconnect"),
+        st.Page("views/health.py", title="Health"),
     ],
     position="top",
 )
