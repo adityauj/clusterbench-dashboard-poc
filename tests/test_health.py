@@ -336,3 +336,123 @@ def test_bucketed_mode_falls_back_to_the_whole_range_when_no_width_works():
 
     assert set(scored["width_days"]) == {health.WHOLE_RANGE}
     assert scored["z"].notna().all()
+
+
+def test_a_low_score_flags_and_a_low_temperature_does_not():
+    below = -(health.FLAG_THRESHOLD + 1)
+
+    assert health.is_flagged(below, "benchmark_score")
+    assert health.is_flagged(below, "avg_freq_mhz")
+    assert not health.is_flagged(below, "temperature_c")
+
+
+def test_a_high_temperature_flags_and_a_high_score_does_not():
+    above = health.FLAG_THRESHOLD + 1
+
+    assert health.is_flagged(above, "temperature_c")
+    assert not health.is_flagged(above, "benchmark_score")
+
+
+def test_power_flags_in_either_direction():
+    assert health.is_flagged(health.FLAG_THRESHOLD + 1, "total_power_w")
+    assert health.is_flagged(-(health.FLAG_THRESHOLD + 1), "total_power_w")
+    assert health.is_flagged(health.FLAG_THRESHOLD + 1, "total_power_mem_w")
+    assert health.is_flagged(-(health.FLAG_THRESHOLD + 1), "total_power_mem_w")
+
+
+def test_a_z_inside_the_threshold_never_flags():
+    inside = health.FLAG_THRESHOLD - 0.01
+    for column in health.DIRECTION:
+        assert not health.is_flagged(inside, column)
+        assert not health.is_flagged(-inside, column)
+
+
+def test_an_undefined_z_never_flags():
+    for column in health.DIRECTION:
+        assert not health.is_flagged(float("nan"), column)
+
+
+def scored_rows(records):
+    """A frame in the shape score_runs returns."""
+    frame = pd.DataFrame.from_records(
+        records, columns=["node_name", "epoch_timestamp", "value", "z"]
+    )
+    frame["width_days"] = pd.Series(
+        [health.WHOLE_RANGE] * len(frame), index=frame.index, dtype="object"
+    )
+    frame["peers"] = health.MIN_PEERS
+    frame["scale_peers"] = health.MIN_PEERS
+    return frame
+
+
+def test_recent_takes_the_last_runs_in_timestamp_order():
+    count = health.PERSISTENCE_RUNS + 5
+    frame = scored_rows([("n1", t, 1.0, 0.0) for t in range(count)])
+
+    result = health.recent(frame, "n1")
+
+    assert len(result) == health.PERSISTENCE_RUNS
+    assert result["epoch_timestamp"].iloc[0] == count - health.PERSISTENCE_RUNS
+    assert result["epoch_timestamp"].iloc[-1] == count - 1
+
+
+def test_persistence_counts_only_the_flagged_runs_among_the_recent_ones():
+    bad = -(health.FLAG_THRESHOLD + 1)
+    records = [("n1", t, 1.0, bad) for t in range(9)]
+    records.append(("n1", 9, 1.0, 0.0))
+    records.append(("n1", 10, 1.0, 0.0))
+
+    result = health.persistence(scored_rows(records), "n1", "benchmark_score")
+
+    # Runs 1..10 are the last ten; eight of them are flagged.
+    assert result["total"] == health.PERSISTENCE_RUNS
+    assert result["bad"] == 8
+    assert result["first"] == 1
+    assert result["last"] == 10
+
+
+def test_persistence_reports_the_real_denominator_below_the_window():
+    bad = -(health.FLAG_THRESHOLD + 1)
+    frame = scored_rows([("n1", 1, 1.0, bad), ("n1", 2, 1.0, 0.0)])
+
+    result = health.persistence(frame, "n1", "benchmark_score")
+
+    assert result["total"] == 2
+    assert result["bad"] == 1
+
+
+def test_persistence_reports_the_median_z_of_the_recent_runs():
+    frame = scored_rows([
+        ("n1", 1, 1.0, -1.0), ("n1", 2, 1.0, -3.0), ("n1", 3, 1.0, -2.0),
+    ])
+
+    result = health.persistence(frame, "n1", "benchmark_score")
+
+    assert result["z"] == pytest.approx(-2.0)
+
+
+def test_persistence_reports_no_z_when_every_recent_run_is_undefined():
+    nan = float("nan")
+    frame = scored_rows([("n1", 1, 1.0, nan), ("n1", 2, 1.0, nan)])
+
+    result = health.persistence(frame, "n1", "benchmark_score")
+
+    assert result["z"] is None
+    assert result["bad"] == 0
+    assert result["total"] == 2
+
+
+def test_recent_windows_matches_recent_for_every_node():
+    # node_table takes the precomputed path for speed; the two must not drift.
+    frame = scored_rows(
+        [("n1", t, 1.0, 0.0) for t in range(health.PERSISTENCE_RUNS + 4)]
+        + [("n2", t, 1.0, -1.0) for t in range(3)]
+    )
+
+    windows = health.recent_windows(frame)
+
+    for node in ("n1", "n2"):
+        expected = health.recent(frame, node)
+        assert list(windows[node]["epoch_timestamp"]) == list(
+            expected["epoch_timestamp"]
+        )

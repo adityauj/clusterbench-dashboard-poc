@@ -281,3 +281,82 @@ def score_runs(run_frame, mode):
         # their NaN z and the page reports insufficient peers.
         _apply_cohort(scored, pending, per_node_stats(scored), WHOLE_RANGE)
     return scored
+
+
+def is_flagged(z, metric_column):
+    """Whether one run's z counts as bad for that metric.
+
+    NaN never flags. An undefined z is "we could not tell", and counting it as
+    bad would make a cohort too thin to score look like a fleet of stragglers.
+    """
+    if z is None or np.isnan(z):
+        return False
+    worse = DIRECTION[metric_column]
+    if worse == WORSE_LOWER:
+        return z <= -FLAG_THRESHOLD
+    if worse == WORSE_HIGHER:
+        return z >= FLAG_THRESHOLD
+    return abs(z) >= FLAG_THRESHOLD
+
+
+def recent(scored, node):
+    """One node's last PERSISTENCE_RUNS runs, oldest first.
+
+    Rows with epoch_timestamp = 0 sort to the front and so are the first to
+    fall out of the window. That is the right way round: those rows are real
+    data with a broken timestamp, and a window meant to describe "lately"
+    should prefer runs whose date is known.
+    """
+    mine = scored[scored["node_name"] == node].sort_values("epoch_timestamp")
+    return mine.tail(PERSISTENCE_RUNS)
+
+
+def recent_windows(scored):
+    """Every node's recent() window, in one pass, keyed by node name.
+
+    Same result as calling recent() per node -- pinned by a test -- but one
+    groupby instead of one boolean mask over the whole frame per node. Five
+    metrics times the 993 nodes in the multinode partition is five thousand
+    masks over a frame of thousands of rows, which is the difference between a
+    page that renders and a page the reader gives up on.
+    """
+    ordered = scored.sort_values(["node_name", "epoch_timestamp"])
+    return {
+        node: window.tail(PERSISTENCE_RUNS)
+        for node, window in ordered.groupby("node_name", sort=True)
+    }
+
+
+def _persistence_from(window, metric_column):
+    """The persistence numbers for an already-selected window.
+
+    Split out so node_table can hand in a window from recent_windows while
+    persistence() below keeps the single-node signature the tests pin. Both
+    paths run this same code, so the fast path cannot drift from the slow one.
+    """
+    if window.empty:
+        return {"bad": 0, "total": 0, "first": None, "last": None, "z": None}
+
+    values = np.asarray(window["z"], dtype="float64")
+    defined = values[~np.isnan(values)]
+    return {
+        "bad": int(sum(is_flagged(z, metric_column) for z in values)),
+        "total": int(len(window)),
+        "first": int(window["epoch_timestamp"].iloc[0]),
+        "last": int(window["epoch_timestamp"].iloc[-1]),
+        "z": float(np.median(defined)) if defined.size else None,
+    }
+
+
+def persistence(scored, node, metric_column):
+    """How many of a node's recent runs were bad, over what span, and its z.
+
+    One window drives all three numbers, so the z, the count and the span on a
+    row always describe the same set of runs. bad counts flags on this metric
+    only: five persistence counts per row would be noise, and the reader is
+    sorting by one metric, which is the one the count belongs to.
+
+    total is the real number of runs found, never padded to PERSISTENCE_RUNS.
+    A node with three runs reads 1/3, not 1/10.
+    """
+    return _persistence_from(recent(scored, node), metric_column)
