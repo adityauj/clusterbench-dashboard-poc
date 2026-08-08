@@ -231,3 +231,108 @@ def test_bucket_index_is_independent_of_the_frame_order():
     backward = health.bucket_index([origin + 8 * day, origin], 7, origin)
 
     assert list(forward) == list(reversed(list(backward)))
+
+
+def test_score_runs_gives_zero_to_a_run_sitting_on_the_cohort_center():
+    frame = evenly_spread_nodes(health.MIN_PEERS, value=100.0, spread=2.0)
+    frame = pd.concat(
+        [frame, run_rows([("scored", 1000, 100.0)])], ignore_index=True
+    )
+
+    scored = health.score_runs(frame, health.POOLED)
+    row = scored[scored["node_name"] == "scored"].iloc[0]
+
+    assert row["z"] == pytest.approx(0.0)
+
+
+def test_score_runs_gives_one_to_a_run_one_scale_above_the_center():
+    frame = evenly_spread_nodes(health.MIN_PEERS, value=100.0, spread=2.0)
+    cohort = health.cohort_stats(health.per_node_stats(frame), "scored")
+    frame = pd.concat([
+        frame,
+        run_rows([("scored", 1000, 100.0 + cohort["scale"])]),
+    ], ignore_index=True)
+
+    scored = health.score_runs(frame, health.POOLED)
+    row = scored[scored["node_name"] == "scored"].iloc[0]
+
+    assert row["z"] == pytest.approx(1.0)
+
+
+def test_score_runs_leaves_z_nan_when_the_cohort_has_no_spread():
+    records = []
+    for i in range(health.MIN_PEERS):
+        records.append((f"peer{i}", 1000, 42.0))
+        records.append((f"peer{i}", 1001, 42.0))
+    records.append(("scored", 1000, 99.0))
+
+    scored = health.score_runs(run_rows(records), health.POOLED)
+    row = scored[scored["node_name"] == "scored"].iloc[0]
+
+    assert np.isnan(row["z"])
+    assert row["peers"] == health.MIN_PEERS
+
+
+def test_score_runs_reports_peers_below_the_minimum_without_raising():
+    frame = evenly_spread_nodes(3, value=100.0, spread=1.0)
+
+    scored = health.score_runs(frame, health.POOLED)
+
+    assert scored["z"].isna().all()
+    assert (scored["peers"] < health.MIN_PEERS).all()
+
+
+def test_pooled_mode_reports_the_whole_range_as_the_width():
+    frame = evenly_spread_nodes(health.MIN_PEERS, value=100.0, spread=2.0)
+
+    scored = health.score_runs(frame, health.POOLED)
+
+    assert set(scored["width_days"]) == {health.WHOLE_RANGE}
+
+
+def test_bucketed_mode_scores_within_the_narrowest_window_that_has_peers():
+    # Every node runs twice inside one day, so the 7-day bucket already holds
+    # MIN_PEERS peers and no widening is needed.
+    day = health.SECONDS_PER_DAY
+    records = []
+    for i in range(health.MIN_PEERS + 1):
+        records.append((f"peer{i}", day, 100.0 - 2.0))
+        records.append((f"peer{i}", day + 1, 100.0 + 2.0))
+
+    scored = health.score_runs(run_rows(records), health.BUCKETED)
+
+    assert set(scored["width_days"]) == {health.BUCKET_WIDTHS_DAYS[0]}
+    assert scored["z"].notna().all()
+
+
+def test_bucketed_mode_widens_when_a_bucket_is_too_thin():
+    # One node per week: no 7-day bucket ever holds more than one node, so
+    # every run must fall through to a wider window. spr1tb's 46 nodes at ~14
+    # runs each over 350 days is this shape.
+    day = health.SECONDS_PER_DAY
+    records = []
+    for i in range(health.MIN_PEERS + 1):
+        base = i * 7 * day
+        records.append((f"peer{i}", base, 100.0 - 2.0))
+        records.append((f"peer{i}", base + 1, 100.0 + 2.0))
+
+    scored = health.score_runs(run_rows(records), health.BUCKETED)
+
+    assert health.BUCKET_WIDTHS_DAYS[0] not in set(scored["width_days"])
+    assert scored["z"].notna().all()
+
+
+def test_bucketed_mode_falls_back_to_the_whole_range_when_no_width_works():
+    # Nodes spread far enough apart that even the widest bucket is one node.
+    day = health.SECONDS_PER_DAY
+    widest = health.BUCKET_WIDTHS_DAYS[-1]
+    records = []
+    for i in range(health.MIN_PEERS + 1):
+        base = i * (widest + 1) * day
+        records.append((f"peer{i}", base, 100.0 - 2.0))
+        records.append((f"peer{i}", base + 1, 100.0 + 2.0))
+
+    scored = health.score_runs(run_rows(records), health.BUCKETED)
+
+    assert set(scored["width_days"]) == {health.WHOLE_RANGE}
+    assert scored["z"].notna().all()

@@ -202,3 +202,82 @@ def bucket_index(timestamps, width_days, origin):
     return (
         (np.asarray(timestamps, dtype="int64") - origin) // width
     ).astype("int64")
+
+
+def _apply_cohort(scored, members, per_node, width_days):
+    """Writes z and its provenance for one window's rows.
+
+    Returns the row labels whose cohort was too thin, so the caller can try a
+    wider window for exactly those and leave the rest alone.
+    """
+    thin = []
+    for node, rows in scored.loc[members].groupby("node_name", sort=True):
+        cohort = cohort_stats(per_node, node)
+        scored.loc[rows.index, "peers"] = cohort["peers"]
+        scored.loc[rows.index, "scale_peers"] = cohort["scale_peers"]
+        if cohort["center"] is None:
+            thin.extend(rows.index)
+            continue
+        scored.loc[rows.index, "width_days"] = width_days
+        if cohort["scale"] is not None:
+            scored.loc[rows.index, "z"] = (
+                (rows["value"] - cohort["center"]) / cohort["scale"]
+            )
+    return thin
+
+
+def score_runs(run_frame, mode):
+    """Every run's z, with the window width it was scored in.
+
+    Adds four columns and changes none: z (NaN wherever the cohort could not
+    support the statistic), width_days, peers and scale_peers. The two counts
+    are what let the page say WHY a cell is empty -- too few peers is a
+    different sentence from a cohort with no spread.
+
+    Widening is driven by peer count alone. A window that reached MIN_PEERS but
+    whose peers happen to have no spread is not widened further: "no spread" is
+    a real finding about that neighbourhood, and widening until some spread
+    appears would report a scale borrowed from a period the run is not in.
+    """
+    scored = run_frame.copy()
+    scored["z"] = np.nan
+    # object dtype explicitly: this column holds either an int width or the
+    # WHOLE_RANGE sentinel, and letting pandas infer from an all-None start
+    # would pick a dtype that rejects the ints assigned later.
+    scored["width_days"] = pd.Series(
+        [WHOLE_RANGE] * len(scored), index=scored.index, dtype="object"
+    )
+    scored["peers"] = 0
+    scored["scale_peers"] = 0
+    if scored.empty:
+        return scored
+
+    if mode == POOLED:
+        _apply_cohort(scored, scored.index, per_node_stats(scored), WHOLE_RANGE)
+        return scored
+
+    origin = int(scored["epoch_timestamp"].min())
+    pending = list(scored.index)
+    for width in BUCKET_WIDTHS_DAYS:
+        if not pending:
+            break
+        buckets = bucket_index(
+            scored.loc[pending, "epoch_timestamp"], width, origin
+        )
+        still_thin = []
+        for bucket in np.unique(buckets):
+            members = [
+                label for label, b in zip(pending, buckets) if b == bucket
+            ]
+            window = scored.loc[members]
+            still_thin.extend(
+                _apply_cohort(scored, members, per_node_stats(window), width)
+            )
+        pending = still_thin
+
+    if pending:
+        # Every width was too thin for these. The whole frame is the last
+        # window there is; if it is still short of MIN_PEERS the rows keep
+        # their NaN z and the page reports insufficient peers.
+        _apply_cohort(scored, pending, per_node_stats(scored), WHOLE_RANGE)
+    return scored
