@@ -77,9 +77,9 @@ One z, computed **per run**:
 ```
 z = (run_value - cohort_center) / cohort_scale
 
-cohort_center = median over peer nodes of (that peer's median in the window)
-cohort_scale  = 1.4826 * median over peer nodes of (that peer's own MAD
-                                                   across its runs in the window)
+peer_medians  = each peer node's median in the window, one value per node
+cohort_center = median(peer_medians)
+cohort_scale  = 1.4826 * median(|peer_medians - cohort_center|)
 ```
 
 MAD rather than standard deviation, and median rather than mean, throughout:
@@ -89,27 +89,40 @@ enough to hide itself. The 1.4826 factor makes the scale match a standard
 deviation for normally distributed data, so a threshold of 2.5 keeps its
 familiar meaning.
 
-#### Why the center and the scale are drawn from different things
+Both halves are **between-node** quantities over the peer node medians. The
+question is whether a node is unusual *among nodes*, so the yardstick is how
+much nodes differ from each other.
 
-The center is a **between-node** quantity — where the peer group sits. The
-scale is a **within-node** quantity — how much a single node's runs normally
-move. That asymmetry is deliberate, and two properties of the data force it.
+#### Superseded: the within-node scale
 
-**A run must be scaled by run-level spread.** The value being scored is one
-run. Dividing it by the spread of peer *node medians* would divide run-level
-noise by a between-node quantity that is systematically smaller, inflating
-every z on the page.
+**Revised 2026-08-08, during implementation.** This spec originally drew the
+scale from *within*-node spread — the median over peers of each peer's own
+run-to-run MAD — on two arguments. Measuring the implementation against
+`results.db` refuted both, and the record is kept here because the argument is
+plausible enough to be made again.
 
-**Between-node spread collapses on homogeneous hardware.** A partition of
-identically-configured nodes has nearly identical node medians, so their MAD
-approaches zero and every trivial deviation reads as an enormous z. It is
-exactly zero whenever a metric reads all-zero, which happens here. Within-node
-run spread does not have that failure mode: it is bounded below by real
-measurement noise.
+- **"A run must be scaled by run-level spread."** It must not: run-level noise
+  is a different and much smaller quantity than the one the question is about.
+  `multinode`/`HPL` node `f0240` read 61.15 °C against 455 peers spanning
+  50.71–60.48 with a median of 53.7 — the hottest node, but inside the peer
+  range. Divided by the run-to-run noise of the 20 peers that happened to run
+  twice that week, it scored **z = 118.4**. Divided by how far apart the 455
+  nodes sit, it scores 5–6.
+- **"Between-node spread collapses on homogeneous hardware."** It does not,
+  here. Across four partitions and every metric it was zero only where the
+  within-node figure was also zero. The all-zero metric columns that motivated
+  the worry never reach the scale at all: `runs()` drops zero readings, so an
+  all-zero metric arrives as an empty frame.
 
-A peer node contributing only **one** run in the window has no within-node MAD.
-It still contributes its value to the center; it contributes nothing to the
-scale. Both counts are reported.
+Measured over the whole dataset, the change takes bucketed max `|z|` from 118
+to 28 on multinode and 45 to 21 on h100, puts medians below 1 where a robust z
+belongs, and makes the two cohort modes agree instead of differing threefold.
+
+It also removed a defect the within-node scale caused on its own: **92% of
+h100 nodes have exactly one run inside a 7-day bucket**, so no peer had a
+within-node spread to contribute and bucketed mode scored only 324 of 908
+runs. A peer now needs only a position, not a spread of its own, so coverage
+is complete in both modes.
 
 ### Cohort membership
 
@@ -118,9 +131,11 @@ The cohort for a run is every **other** node's runs of the same
 
 Two properties of that sentence are load-bearing:
 
-- **Leave-one-out.** A node compared against a cohort containing itself is
-  pulled toward its own value. With cohorts as small as the 15-node spr2tb
-  partition that bias is not negligible.
+- **Leave-one-out, on both halves.** A node compared against a cohort
+  containing itself is pulled toward its own value, and its own deviation
+  inflates the MAD it is then judged against — which is how an outlier hides
+  itself. With cohorts as small as the 15-node spr2tb partition neither bias
+  is negligible.
 - **One contribution per peer node, not per peer row** — which is why both
   the center and the scale are medians *over peer nodes* rather than over
   pooled rows. Within-cohort run counts are mild almost everywhere (a ratio
@@ -171,19 +186,18 @@ which way the node is unusual. Sorting and flagging apply the direction rule.
 
 `T = 2.5`, a named constant.
 
-### Degenerate cases, all real in this data
+### Degenerate cases, both real in this data
 
-- **`cohort_scale == 0`.** Every peer node's runs identical, or the metric
-  reads all-zero. Reachable today: `temperature_c` reads 0 on roughly half of
-  baseline rows and whole partition/benchmark combinations read all-zero. The
-  cell renders `no spread`; it never renders `inf` and never participates in a
-  ranking.
+- **`cohort_scale == 0`.** Every peer node sits on the same value. Reachable
+  today: `temperature_c` reads 0 on roughly half of baseline rows. The cell
+  renders `no spread`; it never renders `inf` and never participates in a
+  ranking. A bucketed window in this state is **not** widened to go looking
+  for spread elsewhere — "every neighbour reads the same" is a real finding
+  about that neighbourhood, and a scale borrowed from a period the run is not
+  in would not be.
 - **Fewer than `MIN_PEERS` peer nodes.** The row shows `insufficient peers`,
   is counted, and is excluded from the ranking rather than ranked on noise.
   `MIN_PEERS = 8`, counted after leave-one-out.
-- **No peer node has more than one run in the window**, so the scale has no
-  contributors even though the center does. Same treatment as
-  `cohort_scale == 0`.
 
 Both states follow the precedent already set by `MIN_RANK_SAMPLES` in
 `analysis/stats.py`: a group that cannot support the statistic is excluded and
@@ -348,7 +362,7 @@ have to rediscover them:
 
 | file | change |
 |---|---|
-| `health.py` | **new** — `runs`, `per_node_stats`, `cohort_stats`, `bucket_index`, `score_runs`, `is_flagged`, `recent`, `persistence`, `worst_gpu`, `node_table`. Pure: no Streamlit, no Plotly, no database. |
+| `health.py` | **new** — `runs`, `per_node_stats`, `cohort_stats`, `all_cohort_stats`, `bucket_index`, `score_runs`, `is_flagged`, `recent`, `recent_windows`, `persistence`, `worst_gpu`, `worst_gpus`, `node_table`. Pure: no Streamlit, no Plotly, no database. |
 | `stats.py` | unchanged |
 | `db.py` | **unchanged** |
 | `filters.py` | the `Cohort` radio and its key |
@@ -360,6 +374,28 @@ statistic is the part of this page most likely to be argued with and revised,
 and in `health.py` it can be unit-tested directly against hand-built frames
 with no database in the loop — the same separation `stats.py` already earns its
 keep by having.
+
+### Every per-node statistic has a batched twin
+
+Three functions exist twice: `cohort_stats` / `all_cohort_stats`, `recent` /
+`recent_windows`, `worst_gpu` / `worst_gpus`. The singular form is the readable
+definition and what the tests assert against; the plural is what `score_runs`
+and `node_table` actually call.
+
+This is not premature. The page runs five metrics over up to 993 nodes and, in
+bucketed mode, ~50 windows. Calling the singular forms in that loop took
+**51.5 seconds** on `multinode`/`HPL` when first measured on 2026-08-08 —
+unusable. The batched forms bring it to **3.6 seconds** with identical output.
+
+`all_cohort_stats` carries the one non-obvious trick: the median of a sorted
+array with a single element removed takes only two or three distinct values
+across every element that could be removed, because it depends on which side
+of the middle the hole falls rather than on where exactly. So the leave-one-out
+centers come out of one sort, and the leave-one-out MADs out of one more sort
+per distinct center.
+
+**Each batched form is pinned against its singular counterpart by a test.**
+They exist only for speed and must never disagree.
 
 ### `db.py` gains no query
 
@@ -380,27 +416,35 @@ plan:
 
 ## Testing
 
-Unit tests against `analysis/health.py` directly, with hand-built arrays:
+Unit tests against `health.py` directly, with hand-built frames:
 
 - z of a value equal to `cohort_center` is 0; a value one `cohort_scale` away
   is 1.
-- Leave-one-out: a node's own runs contribute to neither the center nor the
-  scale of its own cohort.
+- Leave-one-out on the center: a node's own runs do not move the center it is
+  judged against.
+- Leave-one-out on the scale: given near-identical peers plus one wild node,
+  the wild node faces a tighter scale than its peers do, because its own
+  distance is in their cohorts and not its own.
 - One contribution per peer node: a peer with 2,429 runs and a peer with 15
-  move the center equally, and move the scale equally.
-- The scale is drawn from within-node spread: two cohorts with identical node
-  medians but different run-to-run spread produce different z for the same
-  run value.
-- A peer with exactly one run contributes to the center and not to the scale,
-  and both contributor counts are reported.
+  move the center equally.
+- The scale follows how far apart the peer nodes sit: two cohorts on the same
+  center, one ten times as spread out, give scales ten times apart.
+- Run-to-run noise does not set the scale: two cohorts whose nodes sit in the
+  same places, one measured far more noisily, give the same scale. This is the
+  refuted design, pinned so it cannot come back by accident.
+- A cohort where no peer ran twice still has a scale — the condition that
+  broke the within-node version on 92% of h100's 7-day buckets.
 - `cohort_scale == 0` returns the undefined state, not `inf` or a
-  `ZeroDivisionError`.
+  `ZeroDivisionError`, and a bucketed window in that state is not widened.
 - Fewer than `MIN_PEERS` peers returns the insufficient state and is counted.
 - Bucket widening steps 7d → 30d → 90d → all and reports the width used.
 - Direction: a low `benchmark_score` and a high `temperature_c` both flag; a
   low `temperature_c` does not.
 - Persistence over fewer than `N` runs reports the real denominator.
 - Zeros are excluded from both the cohort statistic and the node value.
+- Each batched form (`all_cohort_stats`, `recent_windows`, `worst_gpus`) is
+  pinned against its single-item counterpart, node by node. They exist only
+  for speed and must never disagree.
 
 App-level tests through `AppTest`, following the rule this repo has been
 bitten by twice: **`.select()` and `.set_value()` on a value absent from a
