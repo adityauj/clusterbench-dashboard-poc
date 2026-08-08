@@ -9,12 +9,14 @@ results.db (read-only) at the repo root by default, the same way the
 manual smoke test in the plan does.
 """
 import datetime
+import json
 
 import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import db
+import figures
 
 
 @pytest.fixture(autouse=True)
@@ -187,3 +189,52 @@ def test_benchmark_options_cascade_from_the_chosen_partition():
     narrowed = at.multiselect(key="filter_benchmarks").options
     assert narrowed
     assert set(narrowed) < set(everything)
+
+
+def test_hiding_zeros_removes_them_from_the_bars_and_says_so():
+    """Two states compared rather than one asserted, so the test cannot pass
+    against a page that renders the toggle but ignores it."""
+    at = _run_app()
+    _select_filters(at)
+    assert at.toggle(key="filter_show_zeros").value is True
+
+    def bar_totals():
+        """Rows drawn per chart, counting a panel with no bars as zero.
+
+        A metric reading zero on every row keeps its slot but loses all its
+        data once the zeros are hidden -- there is nothing left to bin. That
+        is the strongest form of "lost rows", not a special case, so it is
+        counted as 0 rather than skipped; skipping it would make this test
+        vacuous on a selection whose only zeros are in such a metric, which
+        is exactly the selection used here.
+        """
+        return [
+            sum(figures.trace_values(json.loads(chart.proto.spec), "y"))
+            for chart in at.get("plotly_chart")
+        ]
+
+    before = bar_totals()
+    shown_notes = [c.value for c in at.caption if "read 0" in c.value]
+    assert shown_notes, "this selection has no zero readings to hide"
+    assert all("shown in the chart" in note for note in shown_notes)
+
+    at.toggle(key="filter_show_zeros").set_value(False)
+    at.run(timeout=30)
+
+    assert not at.exception
+    after = bar_totals()
+    assert any(a < b for a, b in zip(after, before)), (
+        "no chart lost rows when zeros were hidden"
+    )
+    assert all(a <= b for a, b in zip(after, before)), (
+        "hiding zeros added rows to a chart"
+    )
+
+    hidden_notes = [c.value for c in at.caption if "read 0" in c.value]
+    assert hidden_notes
+    assert all("hidden from the chart" in note for note in hidden_notes)
+    # The claim that must not drift: the statistics never included them.
+    assert all("excluded from the statistics." in note for note in hidden_notes)
+
+    # Every chart keeps its slot, including a metric left with nothing to bin.
+    assert len(after) == len(before)

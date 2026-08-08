@@ -12,23 +12,23 @@ import db
 FIXTURE_ROWS_SQL = """
     INSERT INTO results VALUES
     -- NULL era: the collector left both cap columns NULL. Uncapped.
-    ('a100', 'a0121', 'HPL', '', 1735689600, 1000.0, 100.0, 2000.0, 300.0, 50.0, 60.0, NULL, NULL),
-    ('a40', 'a0221', 'HPL', '', 1735689600, 1000.0, 110.0, 2100.0, 310.0, 55.0, 61.0, NULL, NULL),
+    ('a100', 'a0121', 'HPL', 1001, '', 1735689600, 1000.0, 100.0, 2000.0, 300.0, 50.0, 60.0, NULL, NULL),
+    ('a40', 'a0221', 'HPL', 1002, '', 1735689600, 1000.0, 110.0, 2100.0, 310.0, 55.0, 61.0, NULL, NULL),
     -- Uncapped and epoch_timestamp = 0: included only when no date bound is set.
-    ('h100', 'h22-04', 'GPU_STREAM', 'GPU0', 0, 0.0, 200.0, 1500.0, 400.0, 80.0, 70.0, NULL, NULL),
+    ('h100', 'h22-04', 'GPU_STREAM', 1003, 'GPU0', 0, 0.0, 200.0, 1500.0, 400.0, 80.0, 70.0, NULL, NULL),
     -- Zero-cap era: the collector writes 0 into both columns. Also uncapped.
-    ('cpu', 'h9999', 'STREAM', '', 1735689600, 2000.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0, 0),
-    ('multinode', 'f0122,f0123', 'OSU', '', 1735689600, 3000.0, 50.0, 1200.0, 250.0, 40.0, 55.0, 0, 0),
+    ('cpu', 'h9999', 'STREAM', 1004, '', 1735689600, 2000.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0, 0),
+    ('multinode', 'f0122,f0123', 'OSU', 1005, '', 1735689600, 3000.0, 50.0, 1200.0, 250.0, 40.0, 55.0, 0, 0),
     -- Genuinely capped. Two GPUs reporting at one timestamp on h22-05.
-    ('h100', 'h22-05', 'GPU_STREAM', 'GPU0', 1735689600, 4000.0, 999.0, 1500.0, 999.0, 999.0, 999.0, 0, 600),
-    ('h100', 'h22-05', 'GPU_STREAM', 'GPU1', 1735689600, 4000.0, 998.0, 1500.0, 998.0, 998.0, 998.0, 0, 600),
-    ('h100', 'h22-06', 'GPU_DGEMM', 'GPU0', 1735689600, 4000.0, 500.0, 1400.0, 450.0, 0.0, 65.0, 0, 300),
+    ('h100', 'h22-05', 'GPU_STREAM', 1006, 'GPU0', 1735689600, 4000.0, 999.0, 1500.0, 999.0, 999.0, 999.0, 0, 600),
+    ('h100', 'h22-05', 'GPU_STREAM', 1006, 'GPU1', 1735689600, 4000.0, 998.0, 1500.0, 998.0, 998.0, 998.0, 0, 600),
+    ('h100', 'h22-06', 'GPU_DGEMM', 1007, 'GPU0', 1735689600, 4000.0, 500.0, 1400.0, 450.0, 0.0, 65.0, 0, 300),
     -- A partition that only ever appears capped: it must never reach a
     -- no_cap option list.
-    ('preempt', 'p001', 'GPU_DGEMM', 'GPU0', 1735689600, 4000.0, 300.0, 1300.0, 400.0, 0.0, 64.0, 0, 700),
+    ('preempt', 'p001', 'GPU_DGEMM', 1008, 'GPU0', 1735689600, 4000.0, 300.0, 1300.0, 400.0, 0.0, 64.0, 0, 700),
     -- Capped on the CPU but not the GPU. The only row where the two cap
     -- columns disagree, so it is what pins the cpu_power_cap half of NO_CAP.
-    ('spr1tb', 's001', 'STREAM', '', 1735689600, 4000.0, 700.0, 2200.0, 320.0, 60.0, 62.0, 200, 0)
+    ('spr1tb', 's001', 'STREAM', 1009, '', 1735689600, 4000.0, 700.0, 2200.0, 320.0, 60.0, 62.0, 200, 0)
 """
 
 
@@ -40,15 +40,18 @@ def _write_fixture_db(path):
     opens its own short-lived connection from db.RESULTS_DB_PATH. Tests point
     that path at this file instead.
 
-    The schema carries gpu_id and uptime_seconds, which the real table has and
-    the new pages read. It is still a subset of the real table: job_id,
-    sub_job_id and the two energy columns are not read by any page.
+    The schema carries gpu_id, uptime_seconds and job_id, which the real table
+    has and the pages read -- job_id because the Powercap page groups by it to
+    detect a cap label that means nothing (see stats.unfanned). Still a subset
+    of the real table: sub_job_id and the two energy columns are read by no
+    page.
     """
     setup_con = duckdb.connect(str(path))
     try:
         setup_con.execute("""
             CREATE TABLE results (
                 partition VARCHAR, node_name VARCHAR, benchmark_name VARCHAR,
+                job_id BIGINT,
                 gpu_id VARCHAR, epoch_timestamp BIGINT, uptime_seconds DOUBLE,
                 benchmark_score DOUBLE, avg_freq_mhz DOUBLE,
                 total_power_w DOUBLE, total_power_mem_w DOUBLE,
@@ -156,7 +159,7 @@ def test_get_rows_requires_non_empty_selection(con):
 def test_get_rows_returns_every_column_the_pages_read(con):
     df = db.get_rows("no_cap", ("a100",), ("HPL",))
     assert list(df.columns) == [
-        "partition", "node_name", "benchmark_name", "gpu_id",
+        "partition", "node_name", "benchmark_name", "job_id", "gpu_id",
         "epoch_timestamp", "uptime_seconds",
         "benchmark_score", "avg_freq_mhz", "total_power_w",
         "total_power_mem_w", "temperature_c",
@@ -223,7 +226,7 @@ def test_epoch_zero_rule_applies_in_capped_mode_too(con):
     try:
         con2.execute("""
             INSERT INTO results VALUES
-            ('h100', 'h22-07', 'GPU_STREAM', 'GPU0', 0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0, 600)
+            ('h100', 'h22-07', 'GPU_STREAM', 1010, 'GPU0', 0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0, 600)
         """)
     finally:
         con2.close()
@@ -289,10 +292,10 @@ def test_date_bounds_are_exact_utc_epoch_seconds(con):
     try:
         con2.execute("""
             INSERT INTO results VALUES
-            ('a100', 'a0999', 'HPL', '', ?, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
-            ('a100', 'a0999', 'HPL', '', ?, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
-            ('a100', 'a0999', 'HPL', '', ?, 1.0, 3.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
-            ('a100', 'a0999', 'HPL', '', ?, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL)
+            ('a100', 'a0999', 'HPL', 1011, '', ?, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
+            ('a100', 'a0999', 'HPL', 1012, '', ?, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
+            ('a100', 'a0999', 'HPL', 1013, '', ?, 1.0, 3.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL),
+            ('a100', 'a0999', 'HPL', 1014, '', ?, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, NULL, NULL)
         """, [expected_from - 1, expected_from, expected_to, expected_to + 1])
     finally:
         con2.close()
@@ -466,3 +469,77 @@ def test_concurrent_calls_all_return_correct_data(con):
         assert df is not None, f"call {i} returned None instead of a DataFrame"
         assert len(df) == expected_len, \
             f"call {i} expected {expected_len} rows, got {len(df)}"
+
+
+# --- pair rows (the Interconnect page's subject matter) ---
+
+
+def test_pairs_only_offers_just_the_partitions_that_measured_a_link(con):
+    """How the Interconnect page finds its subject matter without naming a
+    benchmark. Only the OSU fixture row joins two nodes with a comma."""
+    assert db.get_partitions("no_cap", pairs_only=True) == ["multinode"]
+
+
+def test_pairs_only_offers_just_the_benchmarks_that_measured_a_link(con):
+    assert db.get_benchmarks(
+        "no_cap", ("multinode",), pairs_only=True
+    ) == ["OSU"]
+
+
+def test_pairs_only_narrows_the_unrestricted_lists(con):
+    """Asserted as a strict subset rather than against a literal list: what
+    else the fixture holds is not this test's subject, and the point is that
+    the flag removes something."""
+    every = db.get_partitions("no_cap")
+    linked = db.get_partitions("no_cap", pairs_only=True)
+    assert set(linked) < set(every)
+
+
+def test_pairs_only_defaults_to_off(con):
+    """Every other page calls these lookups without the flag and must keep
+    seeing single-node rows."""
+    assert db.get_partitions("no_cap") == db.get_partitions("no_cap", False)
+    assert "multinode" in db.get_partitions("no_cap")
+    assert "cpu" in db.get_partitions("no_cap")
+
+
+def test_pairs_only_still_honours_the_cap_mode(con):
+    """The two filters compose. No capped fixture row measures a link, so the
+    capped slice offers no pair partitions at all."""
+    assert db.get_partitions("capped", pairs_only=True) == []
+
+
+def test_pairs_only_cascades_from_the_chosen_partition(con):
+    assert db.get_benchmarks("no_cap", ("cpu",), pairs_only=True) == []
+
+
+def test_singles_only_drops_the_comma_joined_node_names(con):
+    """The Node picker names a machine; a comma-joined name is a link."""
+    every = db.get_nodes("no_cap", ("multinode",))
+    singles = db.get_nodes("no_cap", ("multinode",), singles_only=True)
+    assert every == ["f0122,f0123"]
+    assert singles == []
+
+
+def test_singles_only_keeps_ordinary_node_names(con):
+    assert db.get_nodes("no_cap", ("a100",), singles_only=True) == ["a0121"]
+
+
+def test_singles_only_defaults_to_off(con):
+    """get_nodes stays a plain lookup over the column; the filter bar is what
+    opts in."""
+    assert db.get_nodes("no_cap", ("multinode",)) == db.get_nodes(
+        "no_cap", ("multinode",), singles_only=False
+    )
+
+
+def test_the_two_node_predicates_partition_the_rows(con):
+    """SINGLE_NODE_ROWS is the complement of PAIR_ROWS, so no node name falls
+    outside both or inside both -- the same discipline the cap predicates
+    follow."""
+    for partition in db.get_partitions("no_cap"):
+        every = set(db.get_nodes("no_cap", (partition,)))
+        singles = set(db.get_nodes("no_cap", (partition,), singles_only=True))
+        pairs = {name for name in every if "," in name}
+        assert singles | pairs == every
+        assert singles & pairs == set()

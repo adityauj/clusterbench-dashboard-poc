@@ -27,6 +27,22 @@ CAPPED = "(cpu_power_cap > 0 OR gpu_power_cap > 0)"
 
 CAP_PREDICATES = {"no_cap": NO_CAP, "capped": CAPPED}
 
+# A row that measured a link between two nodes rather than one node on its own.
+# The Interconnect page needs the partitions and benchmarks that report these,
+# and asking the data is what keeps the benchmark's name out of the code: today
+# only OSU stores a comma-joined node_name, but a second pair-reporting
+# benchmark would appear on that page by itself, and a partition that stops
+# running OSU would leave it. Verified 2026-08-07: every such row splits into
+# exactly two tokens.
+PAIR_ROWS = "node_name LIKE '%,%'"
+
+# Its complement: rows naming exactly one machine. The Node picker offers
+# these and nothing else, because a comma-joined name is a measurement of a
+# link and not somewhere you can go and look at a node. Picking one would also
+# be a dead end -- get_rows matches node_name exactly, so a pair name selects
+# only the link rows it came from.
+SINGLE_NODE_ROWS = "node_name NOT LIKE '%,%'"
+
 
 def _cap_predicate(cap_mode):
     """The SQL for one cap mode. Defined here and nowhere else: a page that
@@ -92,6 +108,12 @@ def get_rows(cap_mode, partitions, benchmarks, nodes=None, power_caps=None,
     Returns every column any page reads, including the two cap columns: the
     Powercap page groups by gpu_power_cap and the others use them for nothing,
     which costs one integer per row and saves a second query shape.
+
+    job_id is here for one reason: it is the only column that identifies which
+    run a row belongs to, and the Powercap page needs that to tell a cap level
+    that was measured once from one whose rows are a cross product of every
+    cap with every measurement (see stats.unfanned). epoch_timestamp cannot
+    stand in -- it is 0 on the whole capped slice.
     """
     cap_predicate = _cap_predicate(cap_mode)
     if not partitions or not benchmarks:
@@ -112,6 +134,7 @@ def get_rows(cap_mode, partitions, benchmarks, nodes=None, power_caps=None,
             partition,
             node_name,
             benchmark_name,
+            job_id,
             gpu_id,
             epoch_timestamp,
             uptime_seconds,
@@ -159,20 +182,33 @@ def _distinct(cap_mode, column, filters, extra=None):
 
 
 @st.cache_data(ttl=300)
-def get_partitions(cap_mode):
-    return _distinct(cap_mode, "partition", {})
+def get_partitions(cap_mode, pairs_only=False):
+    return _distinct(
+        cap_mode, "partition", {}, extra=PAIR_ROWS if pairs_only else None
+    )
 
 
 @st.cache_data(ttl=300)
-def get_benchmarks(cap_mode, partitions=()):
-    return _distinct(cap_mode, "benchmark_name", {"partition": partitions})
+def get_benchmarks(cap_mode, partitions=(), pairs_only=False):
+    return _distinct(
+        cap_mode, "benchmark_name", {"partition": partitions},
+        extra=PAIR_ROWS if pairs_only else None,
+    )
 
 
 @st.cache_data(ttl=300)
-def get_nodes(cap_mode, partitions=(), benchmarks=()):
+def get_nodes(cap_mode, partitions=(), benchmarks=(), singles_only=False):
+    """Distinct node names. singles_only drops the comma-joined pair names.
+
+    Off by default so this stays a plain lookup over the column; every filter
+    bar passes it on, since the Node widget names a machine. A benchmark that
+    only ever measured pairs therefore offers no nodes at all, which the
+    filter bar captions rather than leaving as an empty box.
+    """
     return _distinct(
         cap_mode, "node_name",
         {"partition": partitions, "benchmark_name": benchmarks},
+        extra=SINGLE_NODE_ROWS if singles_only else None,
     )
 
 

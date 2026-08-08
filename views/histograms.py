@@ -15,6 +15,7 @@ GROUP_COLUMN = "group"
 
 SPEC = filters.Spec(
     cap_mode="no_cap", partition="multi", benchmark="multi", dates=True,
+    zero_toggle=True,
     required=("partition", "benchmark"),
 )
 
@@ -66,15 +67,17 @@ else:
                 for i, (label, metric_column) in enumerate(metrics.METRICS):
                     with columns[i % 2]:
                         fig = charts.build_distribution(
-                            df, metric_column, label, GROUP_COLUMN
+                            df, metric_column, label, GROUP_COLUMN,
+                            hide_zeros=not selection["show_zeros"],
                         )
-                        st.plotly_chart(fig)
+                        st.plotly_chart(fig, config=charts.PLOT_CONFIG)
 
                         # Zeros mean "no reading was reported" and are numerous
                         # on some metrics. They stay in the bars, so the caption
                         # is what stops the median line looking wrong.
                         note = stats.zero_note(
-                            stats.metric_stats(df[metric_column].to_numpy())
+                            stats.metric_stats(df[metric_column].to_numpy()),
+                            shown=selection["show_zeros"],
                         )
                         if note:
                             st.caption(note)

@@ -20,6 +20,7 @@ SPEC = filters.Spec(
     benchmark="single",
     dates=True,
     gpu_median_toggle=True,
+    zero_toggle=True,
     required=("partition", "node", "benchmark"),
 )
 
@@ -67,13 +68,19 @@ else:
                             charts.build_timeline(
                                 df, metric_column, label,
                                 gpu_median=selection["gpu_median"],
+                                hide_zeros=not selection["show_zeros"],
                             ),
                             key=f"timeline_{metric_column}",
+                            config=charts.PLOT_CONFIG,
                         )
                     with histogram_column:
                         st.plotly_chart(
-                            charts.build_distribution(df, metric_column, label),
+                            charts.build_distribution(
+                                df, metric_column, label,
+                                hide_zeros=not selection["show_zeros"],
+                            ),
                             key=f"histogram_{metric_column}",
+                            config=charts.PLOT_CONFIG,
                         )
 
                         summary = stats.metric_stats(
@@ -89,6 +96,8 @@ else:
                         # Zeros mean "no reading was reported". They stay in
                         # the bars, so the caption is what stops the median
                         # line looking wrong.
-                        note = stats.zero_note(summary)
+                        note = stats.zero_note(
+                            summary, shown=selection["show_zeros"]
+                        )
                         if note:
                             st.caption(note)

@@ -4,7 +4,9 @@ PORT ?= 8501
 
 # Python has no compile step; `check` is the closest equivalent — it byte-compiles
 # every source file so syntax errors surface without starting the app.
-SOURCES := app.py config.py db.py charts.py filters.py metrics.py stats.py views/histograms.py views/node.py
+SOURCES := app.py config.py db.py charts.py filters.py metrics.py pairs.py stats.py \
+           views/histograms.py views/node.py views/correlation.py views/timeline.py \
+           views/powercap.py views/interconnect.py
 
 SMOKE_PORT ?= 8599
 

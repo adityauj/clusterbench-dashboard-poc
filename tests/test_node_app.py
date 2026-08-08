@@ -19,6 +19,12 @@ import filters
 import metrics
 
 
+# Named rather than counted: the bar also carries the always-present "Show
+# zeros" switch, so a bare len(at.toggle) would pass or fail for the wrong
+# reason the moment another toggle is added.
+_GPU_TOGGLE = "Median across GPUs"
+
+
 @pytest.fixture(autouse=True)
 def _clear_state():
     st.cache_data.clear()
@@ -79,7 +85,14 @@ def _selection(with_gpus):
             has_gpus = bool(db.get_gpu_ids("no_cap", (partition,), (benchmark,)))
             if has_gpus is not with_gpus:
                 continue
-            nodes = db.get_nodes("no_cap", (partition,), (benchmark,))
+            # singles_only, matching the widget: a benchmark that measures
+            # links offers no nodes here, and returning a comma-joined name
+            # would hand _select a value the Node box does not contain --
+            # where set_value is a silent no-op and the pin fails for a
+            # reason that never raised.
+            nodes = db.get_nodes(
+                "no_cap", (partition,), (benchmark,), singles_only=True
+            )
             if nodes:
                 return partition, benchmark, nodes[0]
     raise AssertionError(
@@ -165,7 +178,7 @@ def test_the_gpu_toggle_is_absent_for_a_benchmark_with_no_gpu_rows():
     _select(at, partition, benchmark, node)
 
     assert not at.exception
-    assert len(at.toggle) == 0
+    assert _GPU_TOGGLE not in [t.label for t in at.toggle]
 
 
 def test_the_gpu_toggle_is_present_for_a_benchmark_with_gpu_rows():
@@ -174,7 +187,7 @@ def test_the_gpu_toggle_is_present_for_a_benchmark_with_gpu_rows():
     _select(at, partition, benchmark, node)
 
     assert not at.exception
-    assert [t.label for t in at.toggle] == ["Median across GPUs"]
+    assert _GPU_TOGGLE in [t.label for t in at.toggle]
 
 
 def test_the_gpu_toggle_still_renders_every_chart():
@@ -207,35 +220,83 @@ def test_the_gpu_toggle_still_renders_every_chart():
     assert "median across GPUs" in on_traces
 
 
-def test_node_search_narrows_the_rendered_options():
+def test_there_is_no_separate_node_search_box():
+    """Streamlit's own selectbox filters as you type over the options it is
+    given, so the extra text input was narrowing a list the widget could
+    already narrow. It existed to serve a render cap, and the cap existed to
+    keep the list short for it -- both went together."""
     partition, benchmark, node = _selection(with_gpus=False)
+    at = _run_app()
+    _select(at, partition, benchmark, node)
+
+    assert not at.exception
+    assert at.text_input.values == []
+
+
+def test_every_node_is_offered_rather_than_a_capped_slice():
+    """The whole point of removing the cap: a node past the old fiftieth is
+    reachable by typing. Compared against the query rather than a number,
+    since node counts grow."""
+    partition, benchmark, node = _selection(with_gpus=False)
+    at = _run_app()
+    _select(at, partition, benchmark, node)
+
+    offered = at.selectbox(key="filter_nodes").options
+    expected = db.get_nodes(
+        "no_cap", (partition,), (benchmark,), singles_only=True
+    )
+    assert not at.exception
+    assert offered == expected
+
+
+def test_the_node_list_never_offers_a_comma_joined_pair_name():
+    """A comma-joined name measures a link between two machines, not a
+    machine. Picking one here would also be a dead end: get_rows matches
+    node_name exactly, so it would select only the link rows it came from."""
+    partition, benchmark, node = _selection(with_gpus=False)
+    at = _run_app()
+    _select(at, partition, benchmark, node)
+
+    offered = at.selectbox(key="filter_nodes").options
+    assert not at.exception
+    assert offered
+    assert not [name for name in offered if "," in name]
+
+
+def _pairs_only_combination():
+    """A (partition, benchmark) whose every node_name names two machines, so
+    the single-node list for it is empty. Found, not named."""
+    for partition in db.get_partitions("no_cap", pairs_only=True):
+        for benchmark in db.get_benchmarks("no_cap", (partition,), True):
+            singles = db.get_nodes(
+                "no_cap", (partition,), (benchmark,), singles_only=True
+            )
+            if not singles:
+                return partition, benchmark
+    pytest.skip(
+        "every pair-reporting benchmark in results.db also has single-node "
+        "rows, so the empty node list cannot be reached"
+    )
+
+
+def test_a_benchmark_that_only_measures_pairs_explains_its_empty_node_list():
+    """Otherwise an empty dropdown beside a chosen benchmark reads as a broken
+    filter rather than as a benchmark that works differently."""
+    partition, benchmark = _pairs_only_combination()
     at = _run_app()
     at.selectbox(key="filter_partitions").set_value(partition)
     at.run(timeout=30)
-    # Pinned per the file's discipline: .set_value() on an option absent from
-    # the widget is a silent no-op, so an unpinned partition selection could
-    # fail quietly and leave `before` built from the uncascaded node list --
-    # the cascade would be broken and this test would still pass.
     assert at.selectbox(key="filter_partitions").value == partition
     at.selectbox(key="filter_benchmarks").set_value(benchmark)
     at.run(timeout=30)
     assert at.selectbox(key="filter_benchmarks").value == benchmark
 
-    before = at.selectbox(key="filter_nodes").options
-    at.text_input(key="filter_node_search").set_value(node)
-    at.run(timeout=30)
-    after = at.selectbox(key="filter_nodes").options
-
     assert not at.exception
-    # Not `after == [node]`: the search matches with a plain substring test
-    # (see filters.visible_nodes), and real node names can contain one
-    # another -- results.db stores some rows with a comma-joined node_name
-    # ("a0122,a0123"), so a search for "a0122" legitimately also matches that
-    # row's node. Assert the search's actual behaviour instead of a
-    # singleton result that only holds by coincidence of today's data.
-    assert node in after
-    assert all(node in n for n in after)
-    assert len(after) <= len(before)
+    assert at.selectbox(key="filter_nodes").options == []
+    assert (
+        "No single nodes for this benchmark — it measures links between node "
+        "pairs, which the Interconnect page ranks."
+    ) in [c.value for c in at.caption]
 
 
 def test_an_empty_date_window_shows_the_no_data_message():
@@ -368,7 +429,7 @@ def test_a_multi_benchmark_selection_narrows_the_toggle_to_the_one_kept():
     assert kept in (gpu_bench, nogpu_bench)
 
     has_gpus = bool(db.get_gpu_ids("no_cap", (partition,), (kept,)))
-    assert (len(at.toggle) == 1) == has_gpus
+    assert (_GPU_TOGGLE in [t.label for t in at.toggle]) == has_gpus
 
 
 def test_the_samples_and_bins_caption_matches_the_data():
@@ -466,96 +527,6 @@ def test_shows_friendly_error_when_the_query_fails_after_filters_are_set(
     assert at.selectbox(key="filter_benchmarks").value == benchmark
     assert at.selectbox(key="filter_nodes").value == node
     assert [i.value for i in at.info] == []
-
-
-def _partition_benchmark_over_the_node_cap():
-    """A (partition, benchmark, all_nodes) triple whose node list exceeds
-    NODE_OPTION_LIMIT, chosen from the database.
-
-    "no (partition, benchmark) pair has more nodes than the cap" is a
-    genuine dataset shape a smaller results.db may have, so it is fine to
-    skip on -- unlike an empty _no_cap_partitions(), which is asserted before
-    this loop even starts.
-    """
-    for partition in _no_cap_partitions():
-        for benchmark in db.get_benchmarks("no_cap", (partition,)):
-            nodes = db.get_nodes("no_cap", (partition,), (benchmark,))
-            if len(nodes) > filters.NODE_OPTION_LIMIT:
-                return partition, benchmark, nodes
-    pytest.skip(
-        "no (partition, benchmark) pair in results.db has more nodes "
-        "than NODE_OPTION_LIMIT"
-    )
-
-
-def test_the_node_truncation_caption_matches_the_rendered_count():
-    """With no search and no reinserted selection, len(shown) IS
-    NODE_OPTION_LIMIT -- the old `showing {NODE_OPTION_LIMIT}` and the fixed
-    `showing {len(shown)}` print the identical string either way, so that
-    case cannot tell the fix from the bug. The reinserted selection is what
-    does: `reinserted` is a real node past the first NODE_OPTION_LIMIT
-    matches of `search_term` (the nodes' own shared prefix, so it matches
-    every one of them and total > NODE_OPTION_LIMIT), so it gets prepended
-    onto the capped list and the rendered count becomes
-    NODE_OPTION_LIMIT + 1 -- 51, not 50 -- which is what distinguishes the
-    two versions.
-    """
-    partition, benchmark, all_nodes = _partition_benchmark_over_the_node_cap()
-    search_term = os.path.commonprefix(all_nodes)
-    reinserted = all_nodes[filters.NODE_OPTION_LIMIT]  # past the first 50
-
-    # All four written before the first run, not via set_value() across
-    # several reruns: AppTest's Selectbox.index lookup requires a widget's
-    # session-state value to already be a member of its *previous* render's
-    # options, so writing `reinserted` in after the node widget has already
-    # rendered once with the capped list raises ValueError. Setting it before
-    # any script run at all sidesteps that -- the cascade in filters._options
-    # still resolves partition -> benchmark -> node in the right order within
-    # this one run.
-    at = AppTest.from_file("../views/node.py")
-    at.session_state["filter_partitions"] = partition
-    at.session_state["filter_benchmarks"] = benchmark
-    at.session_state["filter_nodes"] = reinserted
-    at.session_state["filter_node_search"] = search_term
-    at.run(timeout=30)
-
-    assert not at.exception
-    assert at.selectbox(key="filter_partitions").value == partition
-    assert at.selectbox(key="filter_benchmarks").value == benchmark
-    assert at.selectbox(key="filter_nodes").value == reinserted
-    shown = at.selectbox(key="filter_nodes").options
-    assert len(shown) == filters.NODE_OPTION_LIMIT + 1
-    assert reinserted in shown
-
-    captions = [c.value for c in at.caption]
-    assert (
-        f"showing {filters.NODE_OPTION_LIMIT + 1} of {len(all_nodes)} — "
-        "type to narrow"
-    ) in captions
-
-
-def test_the_node_search_exclusion_caption_appears_when_the_search_drops_the_selection():
-    """The sibling branch: `elif len(shown) > total`. It fires when the
-    search matches nothing at all (total == 0) but the current selection is
-    still reinserted (kept == [node], so len(shown) == 1 > 0) -- the case a
-    single `total > len(shown)` guard would miss, per filters.visible_nodes's
-    docstring. Any partition/benchmark/node works; the node cap is not the
-    thing under test here.
-    """
-    partition, benchmark, node = _selection(with_gpus=False)
-    at = _run_app()
-    _select(at, partition, benchmark, node)
-
-    at.text_input(key="filter_node_search").set_value(
-        "no-real-node-name-contains-this-marker"
-    )
-    at.run(timeout=30)
-
-    assert not at.exception
-    assert at.selectbox(key="filter_nodes").value == node
-    assert at.selectbox(key="filter_nodes").options == [node]
-    captions = [c.value for c in at.caption]
-    assert "showing the current selection, which the search excludes" in captions
 
 
 def test_the_row_count_caption_matches_the_data():

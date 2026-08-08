@@ -12,13 +12,22 @@ NODE_KEY = "filter_nodes"
 DATE_FROM_KEY = "filter_date_from"
 DATE_TO_KEY = "filter_date_to"
 GPU_MEDIAN_KEY = "filter_gpu_median"
-NODE_SEARCH_KEY = "filter_node_search"
+POWER_CAP_KEY = "filter_power_caps"
+TOP_X_KEY = "filter_top_x"
+SHOW_ZEROS_KEY = "filter_show_zeros"
 
-# How many node options are rendered at once. Not sized to today's largest
-# partition -- it exists so the widget stays usable as the node count grows,
-# which is why the caption reports the true total rather than hiding the
-# truncation.
-NODE_OPTION_LIMIT = 50
+# How many nodes or links a ranking chart shows. Ten fits on screen beside a
+# timeline; the ceiling exists so a partition with a thousand nodes cannot be
+# asked for a thousand bars. Neither number describes today's data -- the
+# ranking is over whatever the selection holds.
+TOP_X_DEFAULT = 10
+TOP_X_MAX = 50
+
+# Zeros are drawn unless the reader turns them off. This default preserves the
+# behaviour every chart had before the toggle existed, and it is the safer
+# way round: a spike at zero looks odd and invites the question, whereas a
+# chart quietly missing a third of its rows looks complete.
+SHOW_ZEROS_DEFAULT = True
 
 # Which session-state key each widget name owns. One mapping, used by
 # readiness, selection and pruning alike, so the three cannot disagree.
@@ -26,6 +35,7 @@ KEYS = {
     "partition": PARTITION_KEY,
     "benchmark": BENCHMARK_KEY,
     "node": NODE_KEY,
+    "power_cap": POWER_CAP_KEY,
 }
 
 
@@ -33,11 +43,22 @@ KEYS = {
 class Spec:
     """What one page wants from the filter bar.
 
-    partition/node/benchmark are "single", "multi" or None (widget absent).
-    `required` names the widgets that must hold a value before the page
-    queries anything -- is_ready is derived from it rather than hand-written
-    per page, which is what stops six pages drifting apart on when they start
-    querying.
+    partition/node/benchmark/power_cap are "single", "multi" or None (widget
+    absent). `required` names the widgets that must hold a value before the
+    page queries anything -- is_ready is derived from it rather than
+    hand-written per page, which is what stops six pages drifting apart on
+    when they start querying.
+
+    pairs_only restricts the Partition and Benchmark option lists to rows that
+    measured a link between two nodes (db.PAIR_ROWS). It is how the
+    Interconnect page finds its own subject matter instead of naming a
+    benchmark: a second pair-reporting benchmark appears there on its own, and
+    a partition that never ran one never appears at all.
+
+    top_x adds the "Top X" count the ranking pages need, and zero_toggle the
+    "Show zeros" switch. Both are plain values with defaults, so unlike the
+    other widgets neither is ever absent from a selection and neither belongs
+    in `required`.
 
     The session-state keys are module constants shared by every page, so a
     Partition chosen on one page survives a switch to another, and one page
@@ -48,8 +69,12 @@ class Spec:
     partition: str | None = None
     node: str | None = None
     benchmark: str | None = None
+    power_cap: str | None = None
     dates: bool = False
     gpu_median_toggle: bool = False
+    top_x: bool = False
+    pairs_only: bool = False
+    zero_toggle: bool = False
     required: tuple = ()
 
 
@@ -106,6 +131,7 @@ def prune(spec, options):
         ("partition", spec.partition),
         ("benchmark", spec.benchmark),
         ("node", spec.node),
+        ("power_cap", spec.power_cap),
     ):
         if not cardinality or name not in options:
             continue
@@ -118,32 +144,22 @@ def prune(spec, options):
             st.session_state[key] = kept
 
 
-def visible_nodes(all_nodes, search, selected=None):
-    """The node options actually rendered, and how many matched in total.
+def node_note(options, benchmark_chosen):
+    """What to say under the Node box, or None when the list speaks for itself.
 
-    Streamlit's selectbox filters as you type, but it renders every option it
-    is given; a partition with a thousand nodes makes that a thousand-item
-    list. The search box narrows first and the cap bounds what is drawn.
-
-    The current selection is always kept: Streamlit raises if a widget's
-    stored value is absent from its options, so the cap must never be allowed
-    to hide the selection itself. A value that is not a real node is left out
-    -- prune() is what clears it.
-
-    The selection goes through _as_list because a page that declares the Node
-    widget "multi" stores a list where a "single" page stores a scalar.
-    Comparing the raw stored value against the node names silently never
-    matches for a list, and the widget then raises on its own value.
-
-    The returned list is therefore at most NODE_OPTION_LIMIT options *plus*
-    whatever the selection contributes: the cap bounds how much is drawn, and
-    is never allowed to hide the selection.
+    There is one case worth explaining: a benchmark that only ever measured
+    links between two machines offers no single nodes at all (see
+    db.SINGLE_NODE_ROWS), and an empty dropdown beside a chosen benchmark
+    reads as a broken filter rather than as a benchmark that works differently.
+    Gated on the benchmark being chosen because an empty list before then is
+    just the cascade waiting for input.
     """
-    term = (search or "").strip().lower()
-    matches = [n for n in all_nodes if term in n.lower()] if term else list(all_nodes)
-    shown = matches[:NODE_OPTION_LIMIT]
-    kept = [v for v in _as_list(selected) if v in all_nodes and v not in shown]
-    return kept + shown, len(matches)
+    if options or not benchmark_chosen:
+        return None
+    return (
+        "No single nodes for this benchmark — it measures links between node "
+        "pairs, which the Interconnect page ranks."
+    )
 
 
 def seed(partition=None, node=None, benchmark=None):
@@ -156,6 +172,16 @@ def seed(partition=None, node=None, benchmark=None):
     A seeded value that does not exist on the destination is removed by
     prune() during render, so a stale hand-off degrades to an unset filter
     rather than to an empty chart with no explanation.
+
+    A caller may only seed keys whose widgets it does not itself render.
+    Streamlit raises StreamlitAPIException on any assignment to a
+    session-state key after that key's widget has been instantiated, and
+    render() instantiates them at the top of the page -- so a page seeding a
+    filter it also shows would crash on the click that triggered the handoff.
+    In practice this costs nothing: a filter the source page shows already
+    holds the value the destination should inherit, precisely because the
+    keys are shared. See views/timeline.py, which seeds the node and leaves
+    the partition and benchmark it displays alone.
     """
     for key, value in (
         (PARTITION_KEY, partition),
@@ -164,6 +190,27 @@ def seed(partition=None, node=None, benchmark=None):
     ):
         if value is not None:
             st.session_state[key] = value
+
+
+def clicked_category(event):
+    """The category label behind a click on a horizontal bar, or None.
+
+    Lives here beside seed() because the two are halves of one handoff: this
+    reads which node was clicked, seed() writes it where the destination page
+    looks. Keeping it out of the page body is also what makes it testable --
+    a page module runs top to bottom inside a Streamlit script run, so a
+    function defined in one cannot be imported and called directly.
+
+    The bars are horizontal, so the category is on y and the value on x.
+    Everything is guarded rather than indexed: an empty selection is the
+    normal state on every rerun that was not a click, and st.plotly_chart
+    returns None entirely when the chart is not in selection mode.
+    """
+    points = (event or {}).get("selection", {}).get("points", [])
+    if not points:
+        return None
+    name = points[0].get("y")
+    return name if isinstance(name, str) and name else None
 
 
 def is_ready(spec):
@@ -184,9 +231,24 @@ def get_selection(spec):
         "partition": _value(PARTITION_KEY, spec.partition),
         "benchmark": _value(BENCHMARK_KEY, spec.benchmark),
         "node": _value(NODE_KEY, spec.node),
+        "power_cap": _value(POWER_CAP_KEY, spec.power_cap),
         "date_from": st.session_state.get(DATE_FROM_KEY) if spec.dates else None,
         "date_to": st.session_state.get(DATE_TO_KEY) if spec.dates else None,
         "gpu_median": bool(st.session_state.get(GPU_MEDIAN_KEY)),
+        # Falls back to the widget's own default rather than to None: a page
+        # that declares top_x always gets a usable count, including on the
+        # very first run before the number input has been drawn once.
+        "top_x": (
+            int(st.session_state.get(TOP_X_KEY) or TOP_X_DEFAULT)
+            if spec.top_x else None
+        ),
+        # True for a page that never declared the toggle, so a page without
+        # one keeps drawing zeros rather than inheriting whatever the last
+        # page with a toggle left in the shared session state.
+        "show_zeros": (
+            bool(st.session_state.get(SHOW_ZEROS_KEY, SHOW_ZEROS_DEFAULT))
+            if spec.zero_toggle else True
+        ),
     }
 
 
@@ -213,15 +275,30 @@ def _options(spec):
     """
     options = {}
     if spec.partition:
-        options["partition"] = db.get_partitions(spec.cap_mode)
+        options["partition"] = db.get_partitions(spec.cap_mode, spec.pairs_only)
         prune(spec, options)
     partitions = tuple(selected(PARTITION_KEY, spec.partition))
     if spec.benchmark:
-        options["benchmark"] = db.get_benchmarks(spec.cap_mode, partitions)
+        options["benchmark"] = db.get_benchmarks(
+            spec.cap_mode, partitions, spec.pairs_only
+        )
         prune(spec, options)
     benchmarks = tuple(selected(BENCHMARK_KEY, spec.benchmark))
     if spec.node:
-        options["node"] = db.get_nodes(spec.cap_mode, partitions, benchmarks)
+        # singles_only always: the Node widget names a machine, and a
+        # comma-joined name is a link. See db.get_nodes.
+        options["node"] = db.get_nodes(
+            spec.cap_mode, partitions, benchmarks, singles_only=True
+        )
+    if spec.power_cap:
+        # Descends from partition and benchmark like every other level, and is
+        # pruned here rather than only at the end for the same reason they are:
+        # the sweep does not cover every partition, so arriving from a page
+        # that chose one it does not cover must drop the stale cap.
+        options["power_cap"] = db.get_power_caps(
+            spec.cap_mode, partitions, benchmarks
+        )
+        prune(spec, options)
     if spec.gpu_median_toggle:
         # Whether there are per-GPU rows to collapse is a property of the data,
         # not of the benchmark's name: a naming convention like "GPU_*" would
@@ -259,32 +336,43 @@ def render(spec):
     # vertical_alignment="bottom" is what puts the button on the same baseline
     # as the inputs -- without it the button floats level with their labels.
     slots = _slots(spec, options)
-    columns = st.columns([width for _, width in slots], vertical_alignment="bottom")
-    for column, (name, _width) in zip(columns, slots):
+    columns = st.columns(len(slots), vertical_alignment="bottom")
+    for column, name in zip(columns, slots):
         with column:
             _render_slot(name, spec, options)
 
 
 def _slots(spec, options):
-    """(name, relative width) for each widget this page shows, left to right.
+    """Each widget this page shows, left to right.
 
-    The search box sits immediately before the Node box it narrows. The GPU
-    toggle appears only when the current selection actually has per-GPU rows.
+    Names only: every slot gets an equal share of the row. The widths used to
+    be hand-tuned per widget -- a wider Node box, narrower dates -- which left
+    the bar looking ragged and made each page's bar a different shape from the
+    next. Equal columns keep one filter looking like another, and the Node box
+    no longer needs extra room now that it has no search field beside it.
+
+    The GPU toggle appears only when the current selection actually has
+    per-GPU rows, so the bar's width is per-render, not per-page.
     """
     slots = []
     if spec.partition:
-        slots.append(("partition", 2))
+        slots.append("partition")
     if spec.node:
-        slots.append(("node_search", 1.4))
-        slots.append(("node", 2))
+        slots.append("node")
     if spec.benchmark:
-        slots.append(("benchmark", 2))
+        slots.append("benchmark")
+    if spec.power_cap:
+        slots.append("power_cap")
     if spec.dates:
-        slots.append(("from", 1.4))
-        slots.append(("to", 1.4))
+        slots.append("from")
+        slots.append("to")
+    if spec.top_x:
+        slots.append("top_x")
     if spec.gpu_median_toggle and options.get("gpu_ids"):
-        slots.append(("gpu_median", 1.6))
-    slots.append(("refresh", 1))
+        slots.append("gpu_median")
+    if spec.zero_toggle:
+        slots.append("show_zeros")
+    slots.append("refresh")
     return slots
 
 
@@ -299,32 +387,52 @@ def _render_slot(name, spec, options):
             "Benchmark", BENCHMARK_KEY, spec.benchmark,
             options.get("benchmark", []),
         )
-    elif name == "node_search":
-        st.text_input("Node search", key=NODE_SEARCH_KEY, placeholder="substring")
     elif name == "node":
-        all_nodes = options.get("node", [])
-        shown, total = visible_nodes(
-            all_nodes,
-            st.session_state.get(NODE_SEARCH_KEY, ""),
-            st.session_state.get(NODE_KEY),
+        # Every node, with no separate search box: Streamlit's own selectbox
+        # and multiselect filter as you type over the options they are given,
+        # so a second text input was narrowing a list the widget could already
+        # narrow itself. That box existed only to serve a render cap, and the
+        # cap only existed to keep the list short for the box -- removing both
+        # together is what makes every node reachable by typing.
+        nodes = options.get("node", [])
+        _selection_widget("Node", NODE_KEY, spec.node, nodes)
+        note = node_note(nodes, bool(selected(BENCHMARK_KEY, spec.benchmark)))
+        if note:
+            st.caption(note)
+    elif name == "power_cap":
+        # Labelled in watts because the raw values are bare integers and a
+        # dropdown reading "200, 300" beside a Partition box does not say what
+        # of. The uncapped reference is deliberately not an option here: it is
+        # the baseline the sweep is compared against, not a level of it.
+        _selection_widget(
+            "Power cap (W)", POWER_CAP_KEY, spec.power_cap,
+            options.get("power_cap", []),
         )
-        _selection_widget("Node", NODE_KEY, spec.node, shown)
-        # More matches than the cap means the list was truncated. More shown
-        # than matched means the selection was reinserted over the search --
-        # the case where the reader most needs telling, and the one a single
-        # `total > len(shown)` guard silently skips, because a search matching
-        # nothing leaves total at 0 while the reinserted selection makes the
-        # rendered list 1.
-        if total > NODE_OPTION_LIMIT:
-            st.caption(f"showing {len(shown)} of {total} — type to narrow")
-        elif len(shown) > total:
-            st.caption("showing the current selection, which the search excludes")
+    elif name == "top_x":
+        st.number_input(
+            "Top X", min_value=1, max_value=TOP_X_MAX,
+            value=TOP_X_DEFAULT, step=1, key=TOP_X_KEY,
+        )
     elif name == "from":
         st.date_input("From", value=None, key=DATE_FROM_KEY)
     elif name == "to":
         st.date_input("To", value=None, key=DATE_TO_KEY)
     elif name == "gpu_median":
         st.toggle("Median across GPUs", key=GPU_MEDIAN_KEY)
+    elif name == "show_zeros":
+        # "Show zeros", not "Hide zeros": the label states what the switch
+        # does when it is on, so an on toggle and a chart containing zeros
+        # agree. The help text carries the half that does not change, because
+        # a reader turning zeros off may reasonably expect the statistics to
+        # move, and they do not.
+        st.toggle(
+            "Show zeros", key=SHOW_ZEROS_KEY, value=SHOW_ZEROS_DEFAULT,
+            help=(
+                "A zero means no reading was reported. Turning this off "
+                "removes those rows from the charts. The statistics exclude "
+                "them either way."
+            ),
+        )
     elif name == "refresh":
         if st.button("Refresh", key="filter_refresh"):
             st.cache_data.clear()

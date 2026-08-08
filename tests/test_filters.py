@@ -189,44 +189,26 @@ def test_selection_of_a_single_widget_survives_a_list_from_another_page():
     assert selection["benchmark"] == "HPL"
 
 
-NODES = [f"n{i:04d}" for i in range(120)] + ["h22-04", "h22-05"]
+# --- the node picker ---
 
 
-def test_visible_nodes_caps_the_rendered_list():
-    shown, total = filters.visible_nodes(NODES, search="")
-    assert len(shown) == filters.NODE_OPTION_LIMIT
-    assert total == len(NODES)
+def test_node_note_is_silent_while_the_list_has_options():
+    assert filters.node_note(["a0121", "a0122"], benchmark_chosen=True) is None
 
 
-def test_visible_nodes_filters_by_a_case_insensitive_substring():
-    shown, total = filters.visible_nodes(NODES, search="H22")
-    assert shown == ["h22-04", "h22-05"]
-    assert total == 2
+def test_node_note_is_silent_before_a_benchmark_is_chosen():
+    """An empty list before then is the cascade waiting for input, not a
+    benchmark that measures links."""
+    assert filters.node_note([], benchmark_chosen=False) is None
 
 
-def test_visible_nodes_returns_everything_when_it_fits():
-    shown, total = filters.visible_nodes(["a", "b"], search="")
-    assert shown == ["a", "b"]
-    assert total == 2
-
-
-def test_visible_nodes_always_keeps_the_current_selection():
-    # Streamlit raises if a widget's stored value is absent from its options,
-    # so the cap must never be allowed to hide the selection itself.
-    shown, _total = filters.visible_nodes(NODES, search="", selected="h22-05")
-    assert "h22-05" in shown
-
-
-def test_visible_nodes_ignores_a_selection_that_is_not_a_real_node():
-    # A stale hand-off names a node from another partition. prune() clears it;
-    # this makes sure it is not resurrected into the option list first.
-    shown, _total = filters.visible_nodes(NODES, search="", selected="gone")
-    assert "gone" not in shown
-
-
-def test_visible_nodes_ignores_surrounding_whitespace_in_the_search():
-    shown, _total = filters.visible_nodes(NODES, search="  h22-04  ")
-    assert shown == ["h22-04"]
+def test_node_note_explains_an_empty_list_under_a_chosen_benchmark():
+    """A benchmark that only ever measured links between two machines offers
+    no single nodes, and an empty dropdown beside a chosen benchmark reads as
+    a broken filter."""
+    note = filters.node_note([], benchmark_chosen=True)
+    assert note is not None
+    assert "Interconnect" in note
 
 
 def test_seed_writes_the_widget_keys():
@@ -243,22 +225,93 @@ def test_seed_leaves_unnamed_keys_alone():
     assert st.session_state[filters.BENCHMARK_KEY] == "STREAM"
 
 
-def test_visible_nodes_keeps_a_selection_the_search_excludes():
-    # Reinsertion must not depend on WHY the selection is missing. If it were
-    # guarded on the cap alone, typing a search term that does not match the
-    # current node would hand the widget an options list without its own
-    # stored value, which raises.
-    shown, total = filters.visible_nodes(NODES, search="n00", selected="h22-05")
-    assert "h22-05" in shown
-    assert total == len([n for n in NODES if "n00" in n])
+# --- the Powercap and ranking widgets ---
 
 
-def test_visible_nodes_keeps_every_value_of_a_multi_select_node_widget():
-    # A page that declares the Node widget "multi" stores a list. Comparing
-    # that list against the node names never matches, so before normalising,
-    # the selection was dropped and the widget raised on its own value.
-    shown, _total = filters.visible_nodes(
-        NODES, search="", selected=["h22-04", "h22-05"]
-    )
-    assert "h22-04" in shown
-    assert "h22-05" in shown
+POWERCAP = filters.Spec(
+    cap_mode="capped", partition="single", node="multi", benchmark="single",
+    power_cap="multi", dates=True,
+    required=("partition", "benchmark"),
+)
+RANKING = filters.Spec(
+    partition="single", benchmark="single", dates=True, top_x=True,
+    required=("partition", "benchmark"),
+)
+
+
+def test_the_power_cap_selection_comes_back_as_a_tuple():
+    st.session_state[filters.POWER_CAP_KEY] = [200, 300]
+    assert filters.get_selection(POWERCAP)["power_cap"] == (200, 300)
+
+
+def test_a_page_without_the_power_cap_widget_reads_none():
+    """A cap left in session state by the Powercap page must not silently
+    filter a page that shows no cap widget."""
+    st.session_state[filters.POWER_CAP_KEY] = [200]
+    assert filters.get_selection(RANKING)["power_cap"] is None
+
+
+def test_a_stale_power_cap_is_pruned_when_the_sweep_no_longer_covers_it():
+    st.session_state[filters.POWER_CAP_KEY] = [200, 999]
+    filters.prune(POWERCAP, {"power_cap": [200, 300]})
+    assert st.session_state[filters.POWER_CAP_KEY] == [200]
+
+
+def test_the_power_cap_widget_is_left_alone_when_its_options_are_missing():
+    """A DB read failure must not wipe a selection the reader can still use."""
+    st.session_state[filters.POWER_CAP_KEY] = [200]
+    filters.prune(POWERCAP, {})
+    assert st.session_state[filters.POWER_CAP_KEY] == [200]
+
+
+def test_top_x_falls_back_to_the_default_before_the_widget_is_drawn():
+    """get_selection runs on the first script run too, before the number
+    input has rendered once and written its value into session state."""
+    assert filters.get_selection(RANKING)["top_x"] == filters.TOP_X_DEFAULT
+
+
+def test_top_x_reads_the_widget_once_it_holds_a_value():
+    st.session_state[filters.TOP_X_KEY] = 25
+    assert filters.get_selection(RANKING)["top_x"] == 25
+
+
+def test_a_page_without_the_ranking_widget_reads_no_top_x():
+    st.session_state[filters.TOP_X_KEY] = 25
+    assert filters.get_selection(MULTI)["top_x"] is None
+
+
+def test_top_x_is_never_required_because_it_always_has_a_value():
+    """is_ready reads KEYS, and a count with a default can never be the thing
+    that gates a page -- so it must not be listed as required anywhere."""
+    assert "top_x" not in filters.KEYS
+
+
+# --- the zero toggle ---
+
+
+ZEROS = filters.Spec(
+    partition="multi", benchmark="multi", dates=True, zero_toggle=True,
+    required=("partition", "benchmark"),
+)
+
+
+def test_zeros_are_shown_by_default():
+    """Preserves the behaviour every chart had before the toggle existed, and
+    is the safer way round: a chart quietly missing rows looks complete."""
+    assert filters.get_selection(ZEROS)["show_zeros"] is True
+
+
+def test_the_zero_toggle_is_read_once_it_holds_a_value():
+    st.session_state[filters.SHOW_ZEROS_KEY] = False
+    assert filters.get_selection(ZEROS)["show_zeros"] is False
+
+
+def test_a_page_without_the_zero_toggle_always_shows_zeros():
+    """The session-state keys are shared, so a page with no toggle must not
+    inherit whatever the last page with one left behind."""
+    st.session_state[filters.SHOW_ZEROS_KEY] = False
+    assert filters.get_selection(MULTI)["show_zeros"] is True
+
+
+def test_the_zero_toggle_is_never_required():
+    assert "show_zeros" not in filters.KEYS

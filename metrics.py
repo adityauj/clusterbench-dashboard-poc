@@ -27,3 +27,9 @@ UNITS = {
 # of the benchmark. Only the Correlation page asks for it, so it is exported
 # separately for that page to append.
 UPTIME = ("Uptime", "uptime_seconds")
+
+# Deliberately absent from UNITS, which mirrors METRICS exactly (pinned by
+# test_units_are_only_defined_for_known_columns). A page iterating
+# METRICS + [UPTIME] through UNITS[column] would raise KeyError on the last
+# entry -- no page does, and the day one needs to, adding the entry should be
+# a conscious change that test makes visible rather than a silent default.

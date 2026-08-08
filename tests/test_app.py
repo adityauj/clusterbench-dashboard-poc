@@ -50,3 +50,130 @@ def test_the_node_page_is_reachable_through_navigation():
 
     assert not at.exception
     assert [t.value for t in at.title] == ["Node"]
+
+
+def test_every_registered_page_is_reachable_through_navigation():
+    """One assertion per st.Page entry, for the failure mode described above:
+    a typo'd path leaves switch_page silently on the default page, so the
+    title is the only evidence the entry resolved.
+
+    The titles are written out rather than derived from app.py, because
+    deriving them from the same list under test would pass just as happily if
+    that list were empty.
+    """
+    at = AppTest.from_file("../app.py")
+    at.run(timeout=30)
+
+    for path, title in [
+        ("views/histograms.py", "Histograms"),
+        ("views/node.py", "Node"),
+        ("views/correlation.py", "Correlation"),
+        ("views/timeline.py", "Timeline"),
+        ("views/powercap.py", "Powercap"),
+        ("views/interconnect.py", "Interconnect"),
+    ]:
+        page = at.switch_page(path)
+        page.run(timeout=60)
+        assert not page.exception, f"{path} raised on boot"
+        assert [t.value for t in page.title] == [title]
+
+
+def test_every_chart_on_every_page_passes_the_shared_plot_config():
+    """A source scan, not a render.
+
+    Double-click-to-reset is the only way back from a zoom, and it is opt-in
+    per chart because Streamlit takes the Plotly config per call rather than
+    globally. Nothing about a page that forgot it looks broken until someone
+    zooms in and cannot get out, so the invariant is checked structurally --
+    a seventh page added later is covered without anyone remembering to.
+
+    Parsed rather than grepped so that `config` inside a comment or a string
+    cannot satisfy it.
+    """
+    import ast
+    import pathlib
+
+    views = sorted(pathlib.Path(__file__).parent.parent.glob("views/*.py"))
+    assert views, "no view modules found"
+
+    missing = []
+    calls = 0
+    for path in views:
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "plotly_chart"):
+                continue
+            calls += 1
+            if not any(kw.arg == "config" for kw in node.keywords):
+                missing.append(f"{path.name}:{node.lineno}")
+
+    assert calls >= len(views), "expected at least one chart per page"
+    assert missing == [], f"st.plotly_chart without config= at {missing}"
+
+
+def test_the_plot_config_reaches_the_rendered_chart():
+    """The scan above proves the argument is written; this proves Streamlit
+    forwards it to the browser, which is what actually enables the reset."""
+    import json
+
+    import dbshapes
+
+    # Read from the database, not written in: a hardcoded partition that stops
+    # appearing would be cleared by prune(), leaving the page gated with no
+    # charts -- and this test would fail for a reason unrelated to the config.
+    partition, benchmark = dbshapes.combination()
+
+    at = AppTest.from_file("../app.py")
+    at.run(timeout=30)
+    at = at.switch_page("views/histograms.py")
+    at.session_state["filter_partitions"] = [partition]
+    at.session_state["filter_benchmarks"] = [benchmark]
+    at.run(timeout=60)
+
+    rendered = at.get("plotly_chart")
+    assert rendered
+    for chart in rendered:
+        assert json.loads(chart.proto.config)["doubleClick"] == "reset+autosize"
+
+
+def test_every_page_renders_its_filter_bar_as_equal_columns():
+    """The widths used to be hand-tuned per widget, which left the bar ragged
+    and made each page's bar a different shape from the next.
+
+    st.columns(n) with no weights produces equal columns, and the proto
+    records each column's weight -- so "all equal" is checkable rather than
+    only visible. Checked on every page at once, because the bar is shared
+    code and a per-page override would be exactly the regression.
+    """
+    at = AppTest.from_file("../app.py")
+    at.run(timeout=30)
+
+    for path in [
+        "views/histograms.py",
+        "views/node.py",
+        "views/correlation.py",
+        "views/timeline.py",
+        "views/powercap.py",
+        "views/interconnect.py",
+    ]:
+        page = at.switch_page(path)
+        page.run(timeout=60)
+        assert not page.exception, f"{path} raised on boot"
+
+        # The filter bar is the first column container on the page; the chart
+        # grids come later and are allowed their own proportions.
+        bar = next(
+            block for block in page.main.children.values()
+            if any(
+                getattr(child, "type", None) == "column"
+                for child in getattr(block, "children", {}).values()
+            )
+        )
+        weights = {
+            child.proto.weight for child in bar.children.values()
+            if getattr(child, "type", None) == "column"
+        }
+        assert len(weights) == 1, f"{path} filter bar has uneven columns: {weights}"

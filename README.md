@@ -2,12 +2,14 @@
 
 A Streamlit dashboard for reading HPC benchmark regression data: pick a partition, a benchmark and a date range, and see how performance, power and thermals are distributed — with the median, the spread around it, and the density of each region of the distribution.
 
-Proof of concept. Two pages so far:
+Proof of concept. Six pages:
 
 - **Histograms** — distributions across a whole selection, one or several `(partition, benchmark)` groups overlaid.
 - **Node** — one node's runs over time, with that node's distribution beside each timeline.
-
-Four more (Correlation, Timeline, Powercap, Interconnect) each get their own spec; tabs are added as they land.
+- **Correlation** — Pearson *r* between every pair of metrics as a heatmap, plus a scatter panel per pair with both axes rescaled to 0–1. The only page that reads `uptime_seconds`.
+- **Timeline** — the nodes whose readings swing widest, ranked by fluctuation percentage, with their lines over time beside the ranking. Clicking a bar opens that node on the Node page.
+- **Powercap** — a violin per cap level, over the rows whose cap level is unambiguous. The only page that reads the capped slice.
+- **Interconnect** — the node pairs measured by a link benchmark, ranked by how far each link (and each node, across its links) sits from the selection median.
 
 ## Requirements
 
@@ -61,13 +63,30 @@ These are not obvious from the schema and each one is load-bearing. Counts quote
   The earlier filter, `cpu_power_cap IS NULL` alone, silently hid every row from the newer era: the whole `cpu` partition, all of the OSU benchmark, and everything recorded after January 2026.
 - **A `0.0` metric value means "no reading was reported"**, not a measured zero — the data stores it as `0.0` rather than NULL, and it is common. Whole partition/benchmark combinations read all-zero (`temperature_c` across the GPU partitions' CPU benchmarks, `total_power_mem_w` across every GPU partition). Current policy: **zeros stay in the chart and are excluded from every statistic**, with a caption on each affected chart saying so. This policy is provisional — see [Known gaps](#known-gaps).
 - **`epoch_timestamp = 0`** on 2,208 rows is a timestamp-capture bug, not corruption — every other column is valid. Those rows are included when no date filter is set and excluded once either bound is picked. That needs an explicit `epoch_timestamp > 0` condition: a To-only filter has no lower bound, so `0 <= to` is trivially true and the rows would otherwise leak in.
+- **The power-cap sweep and the timestamp bug overlap exactly.** Every capped row whose cap level is usable carries `epoch_timestamp = 0`; every row with a real timestamp is one of the ambiguous ones. Measured 2026-08-08: `(6 rows per run, epoch zero) = 2,208` and `(36 rows per run, timestamped) = 11,520`, with no row in either off-diagonal. Since a date bound excludes epoch-zero rows by design, **any date window empties the Powercap page** — so that page says so explicitly rather than showing a generic "No data". Neither predicate is wrong; the overlap is a property of this dataset and is not deducible from either fact alone.
 - **Date bounds are UTC**, built with `tzinfo=timezone.utc`. A naive `datetime.timestamp()` is read as host local time, which made the row count for a given date depend on which machine ran the dashboard (2025-09-26 returns 442 rows read as Europe/Berlin vs. 654 as UTC).
 
 ## Reading the charts
 
-Filters sit in one row at the top of the page, and each page declares which of them it wants: Histograms takes Partition and Benchmark as multi-selects; Node takes Partition, Node and Benchmark one at a time, plus a search box for the node list and a `Median across GPUs` toggle. Nothing queries until that page's required filters are all set.
+Filters sit in one row at the top of the page, and each page declares which of them it wants: Histograms takes Partition and Benchmark as multi-selects; Node takes Partition, Node and Benchmark one at a time, plus a `Median across GPUs` toggle; Timeline and Interconnect add a `Top X` count; Powercap adds a `Power cap (W)` multi-select. Nothing queries until that page's required filters are all set.
+
+**The Node box holds every node and filters as you type** — there is no separate search field. Streamlit's own selectbox and multiselect already narrow their options as you type, so the extra text input was filtering a list the widget could filter itself. It existed only to serve a 50-option render cap, and the cap existed only to keep the list short enough for the box; removing both together is what makes every node reachable. The largest list today is 991 options.
+
+**The Node box never offers a comma-joined name.** A `node_name` like `a0531,a0532` is a measurement of the *link* between two machines, not a machine — and picking one would be a dead end, since `get_rows` matches the name exactly and would select only those link rows. A benchmark that measures nothing else therefore offers no nodes at all, and says so under the box rather than leaving an empty dropdown that reads as a broken filter. Those rows are the Interconnect page's subject.
+
+**Every page that plots raw values has a `Show zeros` toggle**, defaulting to on. A zero means no reading was reported; turning the switch off drops those rows from the charts. The statistics exclude them either way, so the medians and percentages do not move — and the disclosure caption stays either way too, changing only from "shown in the chart" to "hidden from the chart". On Correlation the caption is per panel and counts the rows where *either* of that panel's two metrics read zero, the same pairwise rule *r* uses (`stats.pair_zero_note`). A chart quietly missing a third of its rows is more misleading than one showing a spike at zero, which is also why the default is on. Interconnect has no such toggle by design: every chart on it is a ranking of medians and deviations, which have always excluded zeros, so the switch would visibly do nothing.
+
+Correlation, Timeline and Powercap are single-select on Partition and Benchmark. `benchmark_score` has no common scale across benchmarks — HPL's median is 3,811 and STREAM's is 305 — so a coefficient, a dispersion ranking or a cap sweep computed over two of them pooled would describe which benchmark ran rather than what was asked. Node, where it appears, is multi: narrowing to a few nodes refines one comparable population rather than pooling two.
 
 Option lists cascade — choosing a partition narrows Benchmark to what that partition actually ran, and narrows the Node list to the nodes that ran it. Most `(partition, benchmark)` combinations do not exist, so an uncascaded list would offer dead ends. A selection that a narrowed list no longer contains is dropped before the widget is drawn.
+
+**The filter bar is equal columns on every page.** The widths were hand-tuned per widget until 2026-08-07 — a wider Node box, narrower dates — which left the bar ragged and gave each page's bar a different shape. `st.columns(n)` with no weights keeps one filter looking like another, and the Node box stopped needing extra room when its search field went away.
+
+**Every plot area carries a light border** (`charts.PLOT_BORDER_COLOR`), applied by the chart builders rather than by the pages, so a chart is framed by being a chart. It is drawn from the axis lines rather than as a rectangle shape — a shape would land in `layout.shapes` beside the median lines, which several assertions count. Empty "No data" panels are framed too: an unframed blank in a row of framed panels reads as a rendering failure rather than as a measurement never taken.
+
+**Every chart resets on double-click** — original axis ranges, refitted to the container. That is the way back from any zoom or pan, and it is `charts.PLOT_CONFIG`, passed at every `st.plotly_chart` call because Streamlit takes the Plotly config per chart rather than globally. A test parses `views/*.py` and fails if any call omits it.
+
+**Time plots start their value axis at zero.** Left to fit its data, the axis zooms into whatever narrow band a stable node occupies, and half a percent of drift fills the panel and reads as a collapse — so a wobble is only legible against the size of the number it is a wobble in. This applies to the Node page's timelines and the Timeline page's, where it matters most: those lines were *selected* for swinging widest. The time axis itself is untouched — a date has no zero worth showing, and 1970 is not a baseline. Histograms are unaffected; a count axis already starts at zero.
 
 ### Node
 
@@ -81,30 +100,82 @@ The histogram's bin count is `ceil(sqrt(n))`, clamped to 5–50. A single node c
 
 A **group** is one `(partition, benchmark)` pair, derived from your selection — there is no "Color by" control.
 
-- **One group** → a single histogram whose bars are coloured by their own count along viridis: bright where the distribution is dense, dark where it thins out. A dashed line marks the median, labelled with its value, and a `±N%` badge sits top right.
-- **Several groups** → one histogram per group, overlaid, each a flat viridis sample, all sharing bin edges so the shapes are actually comparable. Every group gets a dashed median line in its own colour, and the medians move into a single top-right block (labels on the lines collide once distributions overlap).
+- **One group** → a single histogram whose bars are coloured by their own count along viridis: bright where the distribution is dense, dark where it thins out. A dashed line marks the median, labelled with its value, and a `±N%` badge sits top left.
+- **Several groups** → one histogram per group, overlaid, each a flat viridis sample, all sharing bin edges so the shapes are actually comparable. Every group gets a dashed median line in its own colour, and the medians move into a single top-left block (labels on the lines collide once distributions overlap).
+
+The badge and the block share the same corner, so the readout does not jump when a second group is added. The Correlation page's scatter panels keep their `r` on the **right**: those are read as a grid, where a left-hand annotation would sit under the previous row's x-axis label.
 - **More than six groups** → the charts still render with all their median lines, but the in-chart block is dropped (seven or more lines overflow the plot) and a caption asks you to narrow the filters. Viridis is a sequential palette; its samples stop being distinguishable long before 24 overlays.
 
 The **fluctuation percentage** takes whichever of the minimum and maximum sits furthest from the median and expresses that gap as a percentage of the median — a single magnitude, not a direction.
 
 A metric with no non-zero reading in the current selection has no median: no line is drawn and both readouts show `N/A`. A median line sitting far from the tallest bar is expected, not a bug — that bar is the spike at zero which the statistics ignore.
 
+### Correlation
+
+A heatmap of Pearson *r* over six metrics — the usual five plus `uptime_seconds`, which no other page reads because it is a property of the node rather than a result of the benchmark. Below it, one scatter panel per unordered pair.
+
+The panels sit **two to a row**. They were briefly laid out as a triangle with one row per x-axis metric, which grouped each row usefully but made the widest row five panels across — too narrow to see the cloud in. Panel size won; the pairs still come out in x-metric order, so the grouping survives in the reading order even though the rows no longer align to it. Each panel carries a dashed **least-squares fit** — the line *r* is the standardised slope of — computed over the same rows as *r* and drawn only across the range those rows span, so it never extrapolates through a region nothing measured.
+
+Zeros split the two halves apart. A scatter **point** is a chart, so zeros plot; ***r*** is a statistic, so it is computed over the rows where **both** metrics are non-zero — pairwise, since dropping zeros per column would pair a real reading against a missing one. A metric that is constant across the selection has no variance and no defined correlation: its cell and its panel both read **No data**, and a caption at the top names the metrics that were never read. That is the common case, not the exotic one — `total_power_mem_w` was entirely zero on 17 of 22 `(partition, benchmark)` combinations on 2026-08-07.
+
+Both scatter axes are rescaled to 0–1, which is what puts panels over watts, megahertz and seconds of uptime on one comparable scale. It does not move the coefficient: Pearson's *r* is invariant under linear rescaling. The fit is computed in the metrics' own units and only its two endpoints are mapped onto those axes — fitting the plotted coordinates instead would be subtly wrong, because `normalise` sends the smallest value to exactly `0.0` and `0` means "never read", so each column's minimum row would silently drop out. The heatmap is the one deliberate departure from viridis in this dashboard — *r* is diverging, and a sequential scale renders −1 and +1 as merely two different colours.
+
+Each panel draws at most `charts.SCATTER_POINT_LIMIT` (2,000) points, taken at even spacing across the frame so every period of the selection is represented and two renders of an unchanged selection show the same points. Only the drawing is capped — *r* is computed over every usable row, so the coefficient does not move when the cap bites, which is what makes it safe for the panel not to mention the thinning at all.
+
+**Both axes are pinned to exactly 0–1 and cannot be left.** `range` sets the opening view and `minallowed`/`maxallowed` bound where zooming and panning may go, so the box means the same thing on all fifteen panels and a drag cannot wander into the empty space outside normalised data. Zooming *within* the box still works, and double-click restores the full square. A fitted line may leave the box and be clipped at the boundary — it is a prediction at the ends of the usable x range, and that can fall outside the y range the whole column spans (7 of 51 panels on 2026-08-07, one reaching −0.30).
+
+A panel shows its coefficient and nothing else. Both row counts it used to carry — the rows behind *r*, and the drawn-of-total when thinned — were removed: they are bookkeeping about the query rather than findings about the metrics, and they were the noisiest thing on a panel whose whole content is one number and a cloud. The axes carry the metric's name without restating the 0–1 scale, for the same reason; it repeated on thirty axis titles.
+
+### Timeline
+
+The nodes whose readings swing widest within one partition and benchmark, ranked by the same **fluctuation percentage** the histograms display. Scale-free, so it stays comparable across metrics, and it reuses one definition of spread rather than adding a second that only this page uses. Each metric gets the ranking beside a timeline of exactly those nodes' lines, against the whole selection's median — the baseline spans every node, including the ones not drawn, since it is what the drawn ones are unusual against.
+
+**The fluctuation axis is fixed at 0–100% on every ranking**, so a bar's width means one thing across all five metrics rather than being relative to whichever node happened to be worst. It has to clip rather than fit: fluctuation is a percentage of the node's *own* median, and a near-zero median sends it to absurd heights — the worst node reached 1.3×10¹³% on `h100` Power Draw on 2026-08-07, and an axis fitted to that renders every other bar as a single pixel. Bars past the end are drawn to the edge, keep their true value on the label and in the hover, and are counted in a caption naming the widest, so the clip hides nothing.
+
+A node needs three real readings to be ranked. Over one reading the fluctuation is exactly 0, which is not "stable" but "never measured twice", and it would sort to the calm end of a ranking of instability; over two it is half the range. Nodes below the threshold are counted in a caption rather than silently dropped or silently ranked — runs per node ranged from 1 to 2,430 on 2026-08-07, so this is a populated case.
+
+Clicking a bar opens that node on the Node page. Only the node is handed over: Partition and Benchmark already hold the right values, and Streamlit forbids writing a session-state key whose widget has already been drawn this run.
+
+### Powercap
+
+One violin per cap level, per metric, grouped on the cap that was actually set. Cap levels come from the database, never a literal list, and the axis sorts them numerically so a widened sweep does not put 1000 W before 200 W. Zeros stay in the violins — a violin is a distribution chart — with the usual caption.
+
+**There is no uncapped baseline.** The page briefly fetched the uncapped runs as a second query and drew them beside the sweep; that was removed on 2026-08-08. This page answers "what did each cap level do", and an uncapped violin on the same axis is a different question wearing the same shape.
+
+**Rows whose cap level is ambiguous are dropped, and the count is reported.** This is the important thing about the page. A run of one GPU should hold one row per cap level; where it holds the cross product of every level with every measurement, the cap column cannot say which reading came from which cap. `stats.unfanned` detects that structurally — more rows in a run than distinct levels — and excludes those runs rather than guessing at the pairing. See [Known gaps](#known-gaps) for what it currently removes and why that matters.
+
+### Interconnect
+
+The rows whose `node_name` names two nodes. The page never mentions a benchmark by name: its Partition and Benchmark lists are restricted to rows matching `node_name LIKE '%,%'`, so it offers exactly what measured a link. Today that is OSU; a second link benchmark would appear on its own, and `preempt`, which never ran one, never appears.
+
+**Not a matrix.** Splitting the pairs into axes gives a grid 0.111% filled on `multinode` (1,060 pairs over 977 nodes) and 7.8% on `spr2tb`, and grid area grows with the square of the node count while measured pairs grow linearly — so a heatmap gets emptier as the cluster grows. Instead there are two rankings per metric: one bar per link, and one bar per node over the links it takes part in at either end. The endpoints are sorted before being joined, so a link measured as (a, b) and one measured as (b, a) land on the same bar.
+
+Both rank by **distance from the selection median**, not "worst first". The metric list has no shared polarity — a low `benchmark_score` is bad, a low `temperature_c` is not — so distance is the only metric-agnostic ordering, and it surfaces both an unusually slow link and an unusually fast one. Each bar carries the **signed** deviation, so direction is on screen even though the sort ignores it.
+
 ## Architecture
 
 ```
 app.py                  entry point; st.navigation(position="top") router
 config.py               RESULTS_DB_PATH, env-var overridable
-db.py                   SQL; the two cap predicates, one short-lived connection
-                        per query, st.cache_data(ttl=300)
+db.py                   SQL; the cap and node-pair predicates, one short-lived
+                        connection per query, st.cache_data(ttl=300)
 filters.py              the horizontal filter row, built from a per-page Spec;
                         owns its st.session_state keys
 metrics.py              the (label, column) metric list every page shares; pure data
-stats.py                median, range, fluctuation %, and the caption disclosing
-                        missing readings; pure — no Streamlit, Plotly or DB
+pairs.py                splits a comma-joined node_name into its two endpoints;
+                        pure, and the only place the pair rule is written
+stats.py                median, range, fluctuation %, Pearson r and its fitted
+                        line, the two ranking helpers, and the caption
+                        disclosing missing readings; pure — no Streamlit,
+                        Plotly or DB
 charts.py               Plotly figures; numpy binning, viridis, median lines, annotations
 views/
   histograms.py         distributions across a selection
   node.py               one node over time, timeline + histogram per metric
+  correlation.py        metric-vs-metric heatmap and scatter panels
+  timeline.py           top-X nodes by fluctuation, and their lines over time
+  powercap.py           violins per cap level, ambiguous rows excluded
+  interconnect.py       link and node rankings over node-pair rows
 ```
 
 A page declares what it needs and `filters.py` owns the rest:
@@ -131,7 +202,7 @@ Two deliberate constraints:
 ## Tests
 
 ```bash
-make test        # 170 tests
+make test        # 384 tests
 make check       # byte-compile every source file
 make all         # check, then test
 make smoke       # boot the server and verify a browser-style (gzip) request
@@ -139,9 +210,9 @@ make smoke       # boot the server and verify a browser-style (gzip) request
 
 Three layers:
 
-- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, and the filter spec by writing `st.session_state` directly.
+- **Pure unit tests** — `tests/test_stats.py`, `tests/test_charts.py`, `tests/test_timeline_chart.py`, `tests/test_pairs.py`, `tests/test_metrics.py`, `tests/test_filters.py`, `tests/test_config.py`. No database, no browser; charts are verified by inspecting the resulting Plotly figure, and the filter spec by writing `st.session_state` directly.
 - **Query tests** — `tests/test_db.py`, against a temp-file fixture database, including a concurrency regression test and timezone-stability tests that run the same query under three `TZ` values. The fixture carries a row of every cap shape, including the only one where the two cap columns disagree — without it the `cpu_power_cap` half of the no-cap predicate could be deleted with the suite still green.
-- **Page tests** — `tests/test_histograms_app.py`, `tests/test_node_app.py`, `tests/test_filters_error_handling.py`, `tests/test_app.py`, driving the real page script (or, for the last, `app.py`'s `st.navigation` router) through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate.
+- **Page tests** — one per page (`tests/test_histograms_app.py`, `test_node_app.py`, `test_correlation_app.py`, `test_timeline_app.py`, `test_powercap_app.py`, `test_interconnect_app.py`), plus `tests/test_filters_error_handling.py` and `tests/test_app.py`, driving the real page script (or, for the last, `app.py`'s `st.navigation` router) through Streamlit's `ScriptRunner` (`AppTest`) with no browser involved. These run against the real `results.db`, so they assert structure — never a row count or a literal partition name, which the next round of benchmarking would invalidate. `tests/figures.py` decodes the base64 arrays Plotly 6 serialises numpy-backed traces into — a test that forgets will not error, it will quietly compare two dicts and pass. `tests/dbshapes.py` holds the shared fixture-finding, and draws the line these suites depend on: an empty option list is the cap-predicate regression and fails loudly, while "no selection of this shape exists" is a plausible dataset and may skip.
 
 One trap worth knowing before writing another page test: `.select()` / `.set_value()` on a value that is not in a widget's options is a **silent no-op in `AppTest`, not an error**. A test can therefore pass or fail for a reason that never raises. Pin the selection (`assert at.selectbox(key=…).value == expected`) before asserting anything that depends on it.
 
@@ -154,13 +225,21 @@ Design specs and implementation plans are tracked in the repo:
 - `docs/superpowers/specs/` — what to build and why, including the decisions that were considered and rejected
 - `docs/superpowers/plans/` — task-by-task implementation plans
 
+Not every spec has a plan beside it. `2026-08-07-remaining-four-pages-design.md` covers Correlation, Timeline, Powercap and Interconnect and was implemented directly from the spec, so there is no matching plan file. It also settles two questions the 2026-08-06 spec left open: Timeline ranks by fluctuation percentage (of the three candidates that spec recorded), and Interconnect is two rankings rather than any kind of grid.
+
 ## Known gaps
 
 - **The zero-reading policy is provisional.** Keeping zeros in the bars while excluding them from the statistics is the current behaviour, not a settled answer. A different treatment is planned; the policy is confined to `stats.py` so that change lands in one place.
 - **A NULL in a metric column would crash the page.** `stats.py` filters NaN; `charts.py` does not, so `np.histogram_bin_edges` raises `ValueError: autodetected range of [nan, nan] is not finite`, and the view's `try/except` covers only the database read. Unreachable on the current data — all five metric columns are fully populated — and it belongs with the zero-policy decision above rather than ahead of it.
 - **`numpy` is imported directly by `stats.py` and `charts.py` but is not pinned in `requirements.txt`**, arriving transitively via pandas/streamlit (2.5.1 in the development venv). Worth pinning.
-- **The power-cap sweep is not reachable from the UI yet.** `db.get_rows` already takes a `cap_mode`, and `"capped"` works, but no page passes it until the Powercap page is built.
-- **Four pages are specified but not built** — Correlation, Timeline, Powercap and Interconnect. Each gets its own spec. Two things are already decided for them: Timeline's Benchmark filter is single-select (pooling HPL and STREAM into one dispersion ranking would rank nodes by which benchmark they ran), and a metric that is entirely zero across a Correlation selection reads "No data" rather than leaving a blank cell.
+- **Clicking the same Timeline bar twice in a row does nothing the second time.** Navigating away leaves the chart's selection in session state, so the page remembers which click it already acted on — otherwise returning to Timeline would bounce you straight back out. An unchanged Plotly selection does not rerun the script anyway; clicking a different bar works normally.
+- **Correlation draws fifteen scatter panels at once**, and there is no control to narrow which pairs are shown. They were `Scattergl` until 2026-08-07: fifteen WebGL contexts on one page exceeds what browsers keep alive, and the panels past the limit rendered as Plotly's "context lost" sad face — annotation and hover intact, plot area dead. They are SVG with a 2,000-point cap now. If the panel count ever grows, the cap is the thing to lower.
+- **84% of the power-cap sweep in `results.db` has an unusable cap label.** Measured 2026-08-08: of 13,728 capped rows, 11,520 sit in `(job_id, gpu_id)` groups of 36 — six cap levels crossed with six measurements — so every level carries every measurement. Grouped by cap, all six violins came out identical, which reads as the finding "capping changes nothing" when it is an artefact of however the table was assembled. The remaining 2,208 rows are clean: one row per level, and power tracks the cap (200 W → 199.7 W median, 700 W → up to 699.6 W).
+
+  The Powercap page now excludes the ambiguous runs and says how many it dropped, so what it draws is trustworthy — for `h100`/`GPU_DGEMM` that leaves 552 of 3,432 rows, and the medians come out monotone across all four live metrics. **This is a data-production bug, not a dashboard bug**, and the fix belongs upstream. `stats.unfanned` is deliberately structural, so it stops excluding anything the moment the table is fixed.
+
+  The dashboard-side alternative, not taken: within a fanned run the six real measurements and six cap levels are both present, so **rank-pairing** them (sort measurements by power, sort caps, pair 1:1) would recover all 11,520 rows. Rejected because it is circular for `total_power_w` — using power to assign the cap and then plotting power by cap guarantees a diagonal — though it would be legitimate for score, frequency and temperature. Worth revisiting only as an explicitly labelled "reconstructed" mode.
+
 - **Negative metric values are assumed impossible.** The fluctuation formula divides by the median, so a negative median would render a nonsensical `±-100.0%`. Confirmed as a non-case for this data; noted so it is not mistaken for an oversight.
 
 ## License
