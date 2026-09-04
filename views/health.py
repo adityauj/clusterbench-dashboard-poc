@@ -7,8 +7,10 @@ import streamlit as st
 import db
 import export
 import filters
+import jobs
 import health
 import metrics
+import panels
 
 # Single-select on both, for the reason Timeline and Node already record:
 # pooling two benchmarks or two partitions produces a figure describing which
@@ -106,6 +108,15 @@ else:
             logging.exception("Failed to read results.db")
             st.error("Couldn't read results.db, retry in a moment.")
         else:
+            # Before anything is derived from the frame and before the
+            # export button takes it, so the file holds exactly the rows
+            # that were drawn. The note is above the empty check on
+            # purpose: a selection an exclusion emptied says so, rather
+            # than reading as a filter that found nothing for reasons of
+            # its own.
+            df, excluded = jobs.exclude(df, selection["exclude_jobs"])
+            panels.exclusion_note(excluded)
+
             if df.empty:
                 st.info("No data for this selection.")
             else:

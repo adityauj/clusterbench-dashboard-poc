@@ -83,3 +83,44 @@ def test_a_reversed_range_is_refused_by_name():
         '"2200-2100" counts down — write the lower id first.'
         " Charts unchanged until it's fixed."
     ]
+
+
+def test_an_exclusion_removes_rows_from_the_row_count():
+    """Compared against a get_rows call rather than a literal: which job ids
+    results.db holds changes as the cluster is re-benchmarked."""
+    partition, benchmark = dbshapes.combination()
+    everything = db.get_rows("no_cap", (partition,), (benchmark,))
+    victim = int(everything["job_id"].iloc[0])
+    expected_rows = len(everything[everything["job_id"] != victim])
+    expected_dropped = len(everything) - expected_rows
+
+    at = AppTest.from_file("../views/histograms.py")
+    at.session_state["filter_partitions"] = [partition]
+    at.session_state["filter_benchmarks"] = [benchmark]
+    at.run(timeout=60)
+    at.text_input(key="filter_exclude_jobs").set_value(str(victim))
+    at.run(timeout=60)
+
+    assert not at.exception
+    captions = [c.value for c in at.caption]
+    assert f"{expected_rows:,} rows" in captions
+    assert f"1 job, {expected_dropped:,} rows excluded" in captions
+
+
+def test_ranges_that_match_nothing_say_so_on_the_page():
+    partition, benchmark = dbshapes.combination()
+    everything = db.get_rows("no_cap", (partition,), (benchmark,))
+    beyond = int(everything["job_id"].max()) + 1
+
+    at = AppTest.from_file("../views/histograms.py")
+    at.session_state["filter_partitions"] = [partition]
+    at.session_state["filter_benchmarks"] = [benchmark]
+    at.run(timeout=60)
+    at.text_input(key="filter_exclude_jobs").set_value(f"{beyond}-{beyond + 10}")
+    at.run(timeout=60)
+
+    assert not at.exception
+    assert "No rows matched the excluded job ids." in [
+        c.value for c in at.caption
+    ]
+    assert f"{len(everything):,} rows" in [c.value for c in at.caption]

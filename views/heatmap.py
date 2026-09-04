@@ -7,7 +7,9 @@ import charts
 import db
 import export
 import filters
+import jobs
 import metrics
+import panels
 import pairs
 
 # The same pairs_only spec the Interconnect page uses, and for the same reason:
@@ -62,6 +64,12 @@ else:
             logging.exception("Failed to read results.db")
             st.error("Couldn't read results.db, retry in a moment.")
         else:
+            # Before pairs.split, so the link rows this page draws are
+            # drawn from the runs that survived the exclusion, and before
+            # the export button takes pair_rows.
+            df, excluded = jobs.exclude(df, selection["exclude_jobs"])
+            panels.exclusion_note(excluded)
+
             pair_rows = pairs.split(df)
 
             if pair_rows.empty:
