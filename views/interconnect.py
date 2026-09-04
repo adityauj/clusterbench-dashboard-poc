@@ -36,8 +36,9 @@ if not filters.is_ready(SPEC):
 else:
     selection = filters.get_selection(SPEC)
 
-    if not db.is_valid_date_range(selection["date_from"], selection["date_to"]):
-        st.warning("From date must be on or before To date.")
+    problem = filters.selection_problem(selection)
+    if problem:
+        st.warning(problem)
     else:
         try:
             df = db.get_rows(

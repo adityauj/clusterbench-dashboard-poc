@@ -332,7 +332,7 @@ def test_from_after_to_shows_the_warning():
 
     assert not at.exception
     assert [w.value for w in at.warning] == [
-        "From date must be on or before To date."
+        "From must be on or before To."
     ]
 
 

@@ -15,6 +15,7 @@ import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
+import charts
 import db
 import figures
 
@@ -89,7 +90,7 @@ def test_from_after_to_shows_warning():
 
     assert not at.exception
     assert [w.value for w in at.warning] == [
-        "From date must be on or before To date."
+        "From must be on or before To."
     ]
 
 
@@ -238,3 +239,108 @@ def test_hiding_zeros_removes_them_from_the_bars_and_says_so():
 
     # Every chart keeps its slot, including a metric left with nothing to bin.
     assert len(after) == len(before)
+
+
+# --- which nodes are in a bar ---
+
+
+def _fullest_bar(at, index=0):
+    """(bar index, count) of the tallest bar on one chart.
+
+    Read off the rendered figure rather than recomputed, so the test selects a
+    bar that is really on screen -- and decoded through figures.values, because
+    Plotly 6 serialises a numpy-backed count array to base64.
+    """
+    spec = json.loads(at.get("plotly_chart")[index].proto.spec)
+    counts = figures.trace_values(spec, "y", index=0)
+    top = max(range(len(counts)), key=lambda i: counts[i])
+    return top, counts[top]
+
+
+def _select_bar(at, metric_column, index, customdata=None):
+    """A click, as it arrives: a selection written into the chart's own
+    session-state key. AppTest has no click API for a Plotly chart."""
+    point = {"point_index": index, "x": 1.0}
+    if customdata is not None:
+        point["customdata"] = customdata
+    at.session_state[f"histogram_{metric_column}"] = {
+        "selection": {"points": [point]}
+    }
+    at.run(timeout=30)
+    return at
+
+
+def test_no_bar_selected_lists_no_nodes():
+    """The state every chart starts in. An empty bordered box under all five
+    would read as five things having failed to load."""
+    at = _run_app()
+    _select_filters(at)
+
+    assert not [c.value for c in at.caption if "selected bars" in c.value]
+
+
+def test_selecting_a_bar_lists_the_distinct_nodes_behind_it():
+    at = _run_app()
+    _select_filters(at)
+    index, count = _fullest_bar(at)
+
+    _select_bar(at, "benchmark_score", index)
+
+    assert not at.exception
+    headings = [c.value for c in at.caption if "selected bars" in c.value]
+    assert len(headings) == 1
+    # Distinct nodes, so no more names than the bar has readings -- a node
+    # measured five times in one bin is one name.
+    listed = [m.value for m in at.markdown if m.value.startswith("- ")]
+    assert listed
+    names = [line[2:] for line in listed[0].splitlines()]
+    assert 0 < len(names) <= count
+    assert len(names) == len(set(names))
+    assert f"{len(names):,} node" in headings[0]
+
+
+def test_the_listed_nodes_are_the_ones_whose_readings_are_in_that_bar():
+    """The panel and the bar have to come from one binning: charts.bin_rows and
+    build_distribution read the same charts.bin_edges."""
+    at = _run_app()
+    _select_filters(at)
+    index, _count = _fullest_bar(at)
+    frame = db.get_rows("no_cap", ("a100",), ("HPL",))
+
+    _select_bar(at, "benchmark_score", index)
+
+    expected = sorted(
+        charts.bin_rows(frame, "benchmark_score", index)["node_name"].unique()
+    )
+    listed = [m.value for m in at.markdown if m.value.startswith("- ")][0]
+    assert [line[2:] for line in listed.splitlines()] == expected
+
+
+def test_selecting_a_bar_of_one_overlay_lists_only_that_overlays_nodes():
+    """With two distributions overlaid, one bar belongs to one of them."""
+    at = _run_app()
+    _select_filters(at, partition="a100", benchmark="HPL")
+    at.multiselect(key="filter_benchmarks").select("STREAM")
+    at.run(timeout=30)
+    index, _count = _fullest_bar(at)
+
+    _select_bar(at, "benchmark_score", index, customdata="a100 · HPL")
+
+    assert not at.exception
+    frame = db.get_rows("no_cap", ("a100",), ("HPL", "STREAM"))
+    frame = frame.assign(group=frame["partition"] + " · " + frame["benchmark_name"])
+    expected = sorted(charts.bin_rows(
+        frame, "benchmark_score", index,
+        group_column="group", group_name="a100 · HPL",
+    )["node_name"].unique())
+    listed = [m.value for m in at.markdown if m.value.startswith("- ")][0]
+    assert [line[2:] for line in listed.splitlines()] == expected
+
+
+def test_every_histogram_can_be_selected_on():
+    at = _run_app()
+    _select_filters(at)
+
+    modes = [list(c.proto.selection_mode) for c in at.get("plotly_chart")]
+    assert len(modes) == 5
+    assert all(modes)

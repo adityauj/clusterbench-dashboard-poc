@@ -8,6 +8,7 @@ import db
 import export
 import filters
 import metrics
+import panels
 import stats
 
 # A group is one (partition, benchmark) pair. There is no "Color by" control:
@@ -33,8 +34,9 @@ else:
     date_from = selection["date_from"]
     date_to = selection["date_to"]
 
-    if not db.is_valid_date_range(date_from, date_to):
-        st.warning("From date must be on or before To date.")
+    problem = filters.selection_problem(selection)
+    if problem:
+        st.warning(problem)
     else:
         try:
             df = db.get_rows(
@@ -76,7 +78,32 @@ else:
                             df, metric_column, label, GROUP_COLUMN,
                             hide_zeros=not selection["show_zeros"],
                         )
-                        st.plotly_chart(fig, config=charts.PLOT_CONFIG)
+                        event = st.plotly_chart(
+                            fig, key=f"histogram_{metric_column}",
+                            config=charts.PLOT_CONFIG, on_select="rerun",
+                        )
+
+                        # A bar pools every node whose reading fell in its bin,
+                        # and which nodes those are is the question a spike
+                        # invites -- is it the whole partition, or three
+                        # machines. Only a selected bar answers it: naming them
+                        # unprompted would hang a several-hundred-name panel
+                        # under all five charts.
+                        #
+                        # Several bars at once is the box-drag case, and the
+                        # names are merged into one list rather than one panel
+                        # per bar: the reader dragged across a range because
+                        # the range is what they were asking about.
+                        names = set()
+                        for index, group in filters.selected_bins(event):
+                            names.update(charts.bin_rows(
+                                df, metric_column, index,
+                                group_column=GROUP_COLUMN, group_name=group,
+                                hide_zeros=not selection["show_zeros"],
+                            )["node_name"].unique())
+                        panels.node_list(
+                            sorted(names), f"{label} — selected bars"
+                        )
 
                         # Zeros mean "no reading was reported" and are numerous
                         # on some metrics. They stay in the bars, so the caption

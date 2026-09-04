@@ -40,6 +40,12 @@ SHOW_ZEROS_DEFAULT = True
 # teaches people to distrust it.
 ORPHAN_TIME_NOTE = "Set a date for this time to apply."
 
+# Shown instead of the charts when the window runs backwards. It says "From"
+# and "To" rather than "From date": with time boxes in the bar the two dates
+# can be equal and only the clock reversed, and naming the dates then
+# describes a condition that holds.
+DATE_ORDER_PROBLEM = "From must be on or before To."
+
 # Which session-state key each widget name owns. One mapping, used by
 # readiness, selection and pruning alike, so the three cannot disagree.
 KEYS = {
@@ -362,6 +368,26 @@ def get_selection(spec):
             if spec.cohort_toggle else None
         ),
     }
+
+
+def selection_problem(selection):
+    """The first reason this selection cannot be queried, or None.
+
+    One function rather than a warning pasted into ten pages. Until the
+    exclusion box existed there was one condition and ten identical copies of
+    its message; a second condition would have meant ten more, and ten copies
+    is how ten pages drift apart on which conditions they check at all.
+
+    Only the first problem is returned, because only one message is drawn.
+    The window is checked before the exclusion: it is the older filter and the
+    one a reader is more likely to be holding wrong.
+
+    Reads the parse error with .get so a caller whose selection predates the
+    exclusion field is answered rather than raising.
+    """
+    if not db.is_valid_date_range(selection["date_from"], selection["date_to"]):
+        return DATE_ORDER_PROBLEM
+    return selection.get("exclude_jobs_error")
 
 
 def _value(key, cardinality):
