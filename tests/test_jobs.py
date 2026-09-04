@@ -112,3 +112,72 @@ def test_one_bad_token_discards_the_whole_list():
     tokens would draw a chart that is filtered, but not the way the box
     says."""
     assert jobs.parse("2100-2200,21OO")[0] == ()
+
+
+def _frame(job_ids):
+    """A frame with the one column the exclusion reads."""
+    return pd.DataFrame({"job_id": job_ids, "benchmark_score": range(len(job_ids))})
+
+
+def test_no_ranges_returns_the_frame_untouched():
+    frame = _frame([1, 2, 3])
+    kept, excluded = jobs.exclude(frame, ())
+    assert list(kept["job_id"]) == [1, 2, 3]
+    assert excluded == jobs.Excluded(rows=0, jobs=0, requested=False)
+
+
+def test_a_range_drops_its_rows_inclusively():
+    """Both endpoints belong to the range: "2100-2200" reads as a batch, and a
+    reader who meant to keep 2200 would have written 2199."""
+    kept, excluded = jobs.exclude(
+        _frame([2099, 2100, 2150, 2200, 2201]), ((2100, 2200),)
+    )
+    assert list(kept["job_id"]) == [2099, 2201]
+    assert excluded.rows == 3
+    assert excluded.jobs == 3
+
+
+def test_several_ranges_are_applied_together():
+    kept, _ = jobs.exclude(
+        _frame([1, 2100, 2300, 2450, 9999]),
+        ((2100, 2200), (2300, 2300), (2400, 2500)),
+    )
+    assert list(kept["job_id"]) == [1, 9999]
+
+
+def test_the_job_count_is_the_ids_present_not_the_width_of_the_range():
+    """Excluding a hundred-wide range when nine of those jobs ran must report
+    nine. The width of the range is not information about this selection."""
+    _kept, excluded = jobs.exclude(_frame([2100, 2100, 2105]), ((2100, 2200),))
+    assert excluded.rows == 3
+    assert excluded.jobs == 2
+
+
+def test_ranges_that_match_nothing_are_still_a_request():
+    """Which is how the caption can say the ranges missed rather than saying
+    nothing at all and leaving a filled-in box looking effective."""
+    kept, excluded = jobs.exclude(_frame([1, 2]), ((2100, 2200),))
+    assert list(kept["job_id"]) == [1, 2]
+    assert excluded == jobs.Excluded(rows=0, jobs=0, requested=True)
+
+
+def test_an_exclusion_can_empty_the_frame():
+    kept, excluded = jobs.exclude(_frame([2100, 2101]), ((2100, 2200),))
+    assert kept.empty
+    assert excluded.rows == 2
+
+
+def test_an_already_empty_frame_is_handled():
+    """Powercap can hand over an empty frame, and a page that raised here
+    would replace the whole selection with a traceback."""
+    kept, excluded = jobs.exclude(_frame([]), ((2100, 2200),))
+    assert kept.empty
+    assert excluded == jobs.Excluded(rows=0, jobs=0, requested=True)
+
+
+def test_the_counts_are_plain_ints():
+    """A numpy integer formats the same but compares oddly and would reach a
+    caption's ":," format as something to be trusted rather than checked."""
+    _kept, excluded = jobs.exclude(_frame([2100]), ((2100, 2200),))
+    assert type(excluded.rows) is int
+    assert type(excluded.jobs) is int

@@ -13,6 +13,9 @@ that decide which rows exist rather than on which of them the reader is
 currently ignoring.
 """
 import re
+from collections import namedtuple
+
+import pandas as pd
 
 # One id, or two separated by a hyphen. Deliberately narrow: an en dash, a
 # half-written range and a stray letter all fail it and are named back to the
@@ -77,3 +80,37 @@ def _merge(ranges):
         else:
             merged.append((lower, upper))
     return tuple(merged)
+
+
+# What one page's exclusion removed. `requested` is not derivable from the
+# other two: rows == 0 means "nothing was dropped", which is a different
+# thing to say depending on whether the reader asked for anything -- an empty
+# box says nothing at all, and a filled-in box whose ranges missed has to say
+# so, or it sits there looking effective.
+Excluded = namedtuple("Excluded", "rows jobs requested")
+
+
+def exclude(frame, ranges):
+    """The frame without the excluded jobs, and what was taken out of it.
+
+    Returns (kept, Excluded). The counts describe this frame rather than the
+    ranges: excluding a hundred-wide range when nine of those jobs ran in the
+    selection reports nine, because the width of a range says nothing about
+    the data.
+
+    Both endpoints are inclusive. "2100-2200" reads as a batch, and a reader
+    who meant to keep 2200 would have written 2199.
+    """
+    if not ranges:
+        return frame, Excluded(rows=0, jobs=0, requested=False)
+
+    dropped = pd.Series(False, index=frame.index)
+    for lower, upper in ranges:
+        dropped |= frame["job_id"].between(lower, upper)
+
+    removed = frame[dropped]
+    return frame[~dropped], Excluded(
+        rows=int(len(removed)),
+        jobs=int(removed["job_id"].nunique()),
+        requested=True,
+    )
