@@ -2,11 +2,22 @@
 
 filters._bound is a pure function taking the two widget values, deliberately:
 reading st.session_state inside it would make this a Streamlit test for
-arithmetic that has nothing to do with Streamlit. The widgets themselves are
-covered by the AppTest suites.
+arithmetic that has nothing to do with Streamlit. Most of this file is
+therefore Streamlit-free.
+
+The exception at the end is the one behaviour that is not arithmetic: a time
+box with no date beside it has to say so on the page, and only a rendered
+page can be asked whether it did.
 """
 import datetime
 
+from streamlit.testing.v1 import AppTest
+
+# Bound before any page script runs: AppTest prepends the script's own
+# directory to sys.path, and views/ holds files whose names collide with root
+# modules (views/gpu.py with gpu.py, views/health.py with health.py), so a
+# page script importing them first resolves the view instead of the module.
+import charts  # noqa: F401
 import filters
 
 
@@ -104,3 +115,30 @@ def test_a_selection_without_the_exclusion_key_is_still_answerable():
     assert filters.selection_problem(
         {"date_from": None, "date_to": None}
     ) is None
+
+
+def test_a_time_with_no_date_says_so_on_the_page():
+    """The value cannot be used -- a time of day names no instant without a
+    day -- and quietly discarding something the reader deliberately typed is
+    how a dashboard teaches people to distrust it."""
+    at = AppTest.from_file("../views/histograms.py")
+    at.run(timeout=60)
+
+    at.time_input(key="filter_time_from").set_value(datetime.time(14, 0))
+    at.run(timeout=60)
+
+    assert not at.exception
+    assert at.session_state["filter_date_from"] is None
+    assert filters.ORPHAN_TIME_NOTE in [c.value for c in at.caption]
+
+
+def test_the_note_goes_away_once_a_date_is_given():
+    at = AppTest.from_file("../views/histograms.py")
+    at.run(timeout=60)
+    at.time_input(key="filter_time_from").set_value(datetime.time(14, 0))
+    at.run(timeout=60)
+    at.date_input(key="filter_date_from").set_value(datetime.date(2026, 1, 1))
+    at.run(timeout=60)
+
+    assert not at.exception
+    assert filters.ORPHAN_TIME_NOTE not in [c.value for c in at.caption]
