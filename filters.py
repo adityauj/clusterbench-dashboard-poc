@@ -1,5 +1,6 @@
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 
 import duckdb
 import streamlit as st
@@ -12,6 +13,8 @@ BENCHMARK_KEY = "filter_benchmarks"
 NODE_KEY = "filter_nodes"
 DATE_FROM_KEY = "filter_date_from"
 DATE_TO_KEY = "filter_date_to"
+TIME_FROM_KEY = "filter_time_from"
+TIME_TO_KEY = "filter_time_to"
 GPU_MEDIAN_KEY = "filter_gpu_median"
 POWER_CAP_KEY = "filter_power_caps"
 TOP_X_KEY = "filter_top_x"
@@ -31,6 +34,12 @@ TOP_X_MAX = 50
 # chart quietly missing a third of its rows looks complete.
 SHOW_ZEROS_DEFAULT = True
 
+# Shown under a time box whose date box is empty. A time of day names no
+# instant without a day to sit in, so the value cannot be used -- and quietly
+# discarding something the reader deliberately typed is how a dashboard
+# teaches people to distrust it.
+ORPHAN_TIME_NOTE = "Set a date for this time to apply."
+
 # Which session-state key each widget name owns. One mapping, used by
 # readiness, selection and pruning alike, so the three cannot disagree.
 KEYS = {
@@ -48,7 +57,7 @@ class Spec:
     partition/node/benchmark/power_cap are "single", "multi" or None (widget
     absent). `required` names the widgets that must hold a value before the
     page queries anything -- is_ready is derived from it rather than
-    hand-written per page, which is what stops six pages drifting apart on
+    hand-written per page, which is what stops nine pages drifting apart on
     when they start querying.
 
     pairs_only restricts the Partition and Benchmark option lists to rows that
@@ -56,6 +65,12 @@ class Spec:
     Interconnect page finds its own subject matter instead of naming a
     benchmark: a second pair-reporting benchmark appears there on its own, and
     a partition that never ran one never appears at all.
+
+    gpu_only restricts the same two option lists to rows that reported a GPU
+    id (db.GPU_ROWS), the way pairs_only restricts them to link measurements.
+    It is how the GPU page finds its own subject matter instead of naming the
+    GPU benchmarks: a benchmark added later that reports per-GPU rows appears
+    there on its own, and a CPU benchmark never does.
 
     top_x adds the "Top X" count the ranking pages need, zero_toggle the
     "Show zeros" switch, and cohort_toggle the Health page's choice of which
@@ -77,6 +92,7 @@ class Spec:
     gpu_median_toggle: bool = False
     top_x: bool = False
     pairs_only: bool = False
+    gpu_only: bool = False
     zero_toggle: bool = False
     cohort_toggle: bool = False
     required: tuple = ()
@@ -217,11 +233,77 @@ def clicked_category(event):
     return name if isinstance(name, str) and name else None
 
 
+def selected_categories(event, axis="x"):
+    """Every distinct category behind a selection, sorted.
+
+    The plural of clicked_category, and on the other axis by default: the
+    Cluster page's bars are vertical, so a node name is on x -- and its charts
+    are hundreds of bars wide, where dragging a box across a stretch of them
+    is the only practical way to ask about more than one at a time. That drag
+    arrives as one selection holding one point per bar.
+
+    De-duplicated and sorted because what reads this lists node names: a node
+    appears once however many of its bars the drag caught, and a list the
+    reader has to scroll wants an order they can predict.
+    """
+    points = (event or {}).get("selection", {}).get("points", [])
+    names = {point.get(axis) for point in points}
+    return sorted(name for name in names if isinstance(name, str) and name)
+
+
+def selected_bins(event):
+    """[(bar index, group)] for a selection on a histogram, sorted.
+
+    The index is Plotly's own point_index -- the bar's position, which is the
+    bin's position, so nothing here has to match a click's x against a bin
+    centre and there is no float equality on binned arithmetic to get wrong.
+
+    `group` is the bar's customdata, which build_distribution sets to the name
+    of the overlay the bar belongs to and leaves absent on a single-group
+    chart. None therefore means "this chart has one distribution", not
+    "unknown", and charts.bin_rows reads it that way.
+
+    Guarded rather than indexed throughout, for the reason clicked_category
+    is: an empty selection is the normal state on every rerun that was not a
+    click, and st.plotly_chart returns None entirely when the chart is not in
+    selection mode.
+    """
+    points = (event or {}).get("selection", {}).get("points", [])
+    found = set()
+    for point in points:
+        index = point.get("point_index")
+        if index is None:
+            continue
+        data = point.get("customdata")
+        if isinstance(data, (list, tuple)):
+            data = data[0] if data else None
+        found.add((int(index), data if isinstance(data, str) else None))
+    return sorted(found, key=lambda entry: (entry[0], entry[1] or ""))
+
+
 def is_ready(spec):
     """True once every widget named in spec.required holds a value."""
     return all(
         bool(st.session_state.get(KEYS[name])) for name in spec.required
     )
+
+
+def _bound(day, moment):
+    """One date bound, with its time box folded in.
+
+    Three outcomes, and the middle one is the point: a date whose time box is
+    blank stays a `date`, so db._bound_epoch still widens it to the whole UTC
+    day and every filter made before the time boxes existed returns the same
+    rows. Only a date with a time typed beside it becomes a `datetime`.
+
+    Takes the two values rather than reading session state, so the folding is
+    testable without a script context.
+    """
+    if day is None:
+        return None
+    if moment is None:
+        return day
+    return datetime.combine(day, moment)
 
 
 def get_selection(spec):
@@ -230,14 +312,30 @@ def get_selection(spec):
     A "single" widget gives a scalar or None; a "multi" widget gives a tuple,
     which is hashable and so can be passed straight to an st.cache_data
     -decorated query. A widget the spec omits reads None.
+
+    "date_from" and "date_to" carry the time boxes folded in, so a bound is
+    None, a `date`, or a `datetime` depending on how much of the pair the
+    reader filled in. Folded here rather than passed on as two more values:
+    the selection keeps exactly two date keys, which is what leaves
+    db.get_rows's signature and all ten views' calls to it untouched.
     """
     return {
         "partition": _value(PARTITION_KEY, spec.partition),
         "benchmark": _value(BENCHMARK_KEY, spec.benchmark),
         "node": _value(NODE_KEY, spec.node),
         "power_cap": _value(POWER_CAP_KEY, spec.power_cap),
-        "date_from": st.session_state.get(DATE_FROM_KEY) if spec.dates else None,
-        "date_to": st.session_state.get(DATE_TO_KEY) if spec.dates else None,
+        "date_from": (
+            _bound(
+                st.session_state.get(DATE_FROM_KEY),
+                st.session_state.get(TIME_FROM_KEY),
+            ) if spec.dates else None
+        ),
+        "date_to": (
+            _bound(
+                st.session_state.get(DATE_TO_KEY),
+                st.session_state.get(TIME_TO_KEY),
+            ) if spec.dates else None
+        ),
         "gpu_median": bool(st.session_state.get(GPU_MEDIAN_KEY)),
         # Falls back to the widget's own default rather than to None: a page
         # that declares top_x always gets a usable count, including on the
@@ -289,12 +387,14 @@ def _options(spec):
     """
     options = {}
     if spec.partition:
-        options["partition"] = db.get_partitions(spec.cap_mode, spec.pairs_only)
+        options["partition"] = db.get_partitions(
+            spec.cap_mode, spec.pairs_only, spec.gpu_only
+        )
         prune(spec, options)
     partitions = tuple(selected(PARTITION_KEY, spec.partition))
     if spec.benchmark:
         options["benchmark"] = db.get_benchmarks(
-            spec.cap_mode, partitions, spec.pairs_only
+            spec.cap_mode, partitions, spec.pairs_only, spec.gpu_only
         )
         prune(spec, options)
     benchmarks = tuple(selected(BENCHMARK_KEY, spec.benchmark))
@@ -425,6 +525,20 @@ def _control_slots(spec, options):
     return slots
 
 
+def _orphan_time_note(date_key, time_key):
+    """Says so when a time box has no date beside it to sit in.
+
+    The test is `is not None` rather than truthiness: time(0, 0) is truthy in
+    Python 3, but writing the check the short way is how a later edit turns
+    midnight into "no time given".
+    """
+    if (
+        st.session_state.get(time_key) is not None
+        and st.session_state.get(date_key) is None
+    ):
+        st.caption(ORPHAN_TIME_NOTE)
+
+
 def _render_slot(name, spec, options):
     if name == "partition":
         _selection_widget(
@@ -463,9 +577,30 @@ def _render_slot(name, spec, options):
             value=TOP_X_DEFAULT, step=1, key=TOP_X_KEY,
         )
     elif name == "from":
-        st.date_input("From", value=None, key=DATE_FROM_KEY)
+        # Stacked in one column rather than given a column each: the bar is
+        # cut into equal columns and Powercap's row already holds seven, so
+        # two more would leave every box too narrow to read a date back. The
+        # labels say UTC because the bounds have always been UTC days (see
+        # db._add_date_bounds) and nothing on screen admitted it -- a time box
+        # without that word invites the reader to type their own wall clock.
+        #
+        # The time label is written out and then collapsed, so a screen reader
+        # still hears it while the eye reads the pair as one control. step=60
+        # gives minute resolution, which epoch_timestamp -- stored in seconds
+        # -- can actually honour.
+        st.date_input("From (UTC)", value=None, key=DATE_FROM_KEY)
+        st.time_input(
+            "From time (UTC)", value=None, step=60, key=TIME_FROM_KEY,
+            label_visibility="collapsed",
+        )
+        _orphan_time_note(DATE_FROM_KEY, TIME_FROM_KEY)
     elif name == "to":
-        st.date_input("To", value=None, key=DATE_TO_KEY)
+        st.date_input("To (UTC)", value=None, key=DATE_TO_KEY)
+        st.time_input(
+            "To time (UTC)", value=None, step=60, key=TIME_TO_KEY,
+            label_visibility="collapsed",
+        )
+        _orphan_time_note(DATE_TO_KEY, TIME_TO_KEY)
     elif name == "gpu_median":
         st.toggle("Median across GPUs", key=GPU_MEDIAN_KEY)
     elif name == "show_zeros":
