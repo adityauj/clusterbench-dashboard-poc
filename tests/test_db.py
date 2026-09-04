@@ -1,5 +1,5 @@
 import threading
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import duckdb
 import pytest
@@ -344,6 +344,72 @@ def test_utc_date_conversion_matches_hand_computed_bounds():
     assert hi == 1758931199
 
 
+def test_a_date_bound_still_spans_the_whole_utc_day():
+    """The date-only path is unchanged by the time boxes: a bare date must
+    still reach the query as the first and last second of its UTC day."""
+    assert db._bound_epoch(date(2025, 9, 26), time.min) == 1758844800
+    assert db._bound_epoch(date(2025, 9, 26), time.max) == 1758931199
+
+
+def test_a_datetime_bound_is_read_as_a_utc_instant():
+    """`edge` is ignored once the reader has named a time of day."""
+    assert db._bound_epoch(datetime(2025, 1, 1, 0, 0, 1), time.min) == 1735689601
+    assert db._bound_epoch(datetime(2025, 1, 1, 0, 0, 1), time.max) == 1735689601
+
+
+def test_an_aware_bound_keeps_its_own_zone():
+    """Pinning UTC onto a datetime that already carries an offset would shift
+    the instant the caller asked for. Only naive values are pinned."""
+    berlin = timezone(timedelta(hours=1))
+    assert db._bound_epoch(
+        datetime(2025, 1, 1, 1, 0, 0, tzinfo=berlin), time.min
+    ) == 1735689600
+
+
+def test_a_time_of_day_lower_bound_excludes_earlier_rows_the_same_day(con):
+    """The fixture's timestamped rows all sit at 2025-01-01 00:00:00 UTC, so a
+    bound one second later must empty the result while the bound at the
+    instant itself keeps it."""
+    at_the_instant = db.get_rows(
+        "no_cap", ("a100",), ("HPL",),
+        date_from=datetime(2025, 1, 1, 0, 0, 0),
+    )
+    assert len(at_the_instant) == 1
+
+    one_second_later = db.get_rows(
+        "no_cap", ("a100",), ("HPL",),
+        date_from=datetime(2025, 1, 1, 0, 0, 1),
+    )
+    assert one_second_later.empty
+
+
+def test_a_time_of_day_upper_bound_excludes_later_rows_the_same_day(con):
+    before_the_instant = db.get_rows(
+        "no_cap", ("a100",), ("HPL",),
+        date_to=datetime(2024, 12, 31, 23, 59, 59),
+    )
+    assert before_the_instant.empty
+
+
+def test_is_valid_date_range_compares_a_date_against_a_datetime():
+    """Python refuses to order a date against a datetime. With time boxes in
+    the bar one side can be either, so this must not raise."""
+    assert db.is_valid_date_range(
+        date(2026, 1, 1), datetime(2026, 1, 1, 9, 0)
+    ) is True
+    assert db.is_valid_date_range(
+        datetime(2026, 1, 1, 18, 0), date(2026, 1, 1)
+    ) is True
+
+
+def test_is_valid_date_range_rejects_a_reversed_same_day_window():
+    """The dates are equal and only the times run backwards -- the case the
+    old date-only check could not see."""
+    assert db.is_valid_date_range(
+        datetime(2026, 1, 1, 18, 0), datetime(2026, 1, 1, 9, 0)
+    ) is False
+
+
 # --- cascading option lookups ---
 
 
@@ -543,3 +609,51 @@ def test_the_two_node_predicates_partition_the_rows(con):
         pairs = {name for name in every if "," in name}
         assert singles | pairs == every
         assert singles & pairs == set()
+
+
+def test_gpu_rows_predicate_matches_get_gpu_ids_extra():
+    """The constant and the query that used to inline it stay in step.
+
+    get_gpu_ids built its own copy of this string. Two copies is two places
+    for "an empty gpu_id is a CPU row" to drift, and the drift would be
+    silent: the page would simply offer a CPU benchmark it cannot draw.
+    """
+    assert db.GPU_ROWS == "gpu_id IS NOT NULL AND gpu_id <> ''"
+
+
+def test_gpu_only_partitions_are_a_subset_of_all_partitions():
+    every = db.get_partitions("no_cap")
+    gpu = db.get_partitions("no_cap", gpu_only=True)
+    assert gpu, (
+        "no partition reports per-GPU rows -- this points at GPU_ROWS or at "
+        "the cap predicate, not at a genuine gap in the dataset"
+    )
+    assert set(gpu) <= set(every)
+
+
+def test_every_gpu_only_partition_actually_has_gpu_ids():
+    """The filter's promise, checked against the data rather than restated.
+
+    A partition offered here whose benchmarks report no GPU ids would give
+    the page a selection it can only render as empty.
+    """
+    for partition in db.get_partitions("no_cap", gpu_only=True):
+        benchmarks = db.get_benchmarks(
+            "no_cap", (partition,), gpu_only=True
+        )
+        assert benchmarks, f"{partition} offered with no GPU benchmark"
+        for benchmark in benchmarks:
+            assert db.get_gpu_ids("no_cap", (partition,), (benchmark,)), (
+                f"{partition}/{benchmark} offered with no GPU ids"
+            )
+
+
+def test_gpu_only_and_pairs_only_are_independent_flags():
+    """Both narrow, neither is the other.
+
+    A link measurement and a per-GPU measurement are different subjects, and
+    a page asking for one must not receive the other's option list.
+    """
+    gpu = set(db.get_partitions("no_cap", gpu_only=True))
+    pairs = set(db.get_partitions("no_cap", pairs_only=True))
+    assert gpu != pairs

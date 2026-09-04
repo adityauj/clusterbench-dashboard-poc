@@ -66,6 +66,16 @@ PAIR_ROWS = "node_name LIKE '%,%'"
 SINGLE_NODE_ROWS = "node_name NOT LIKE '%,%'"
 
 
+# A row that measured one GPU rather than a whole node. Per-GPU benchmarks
+# store an id here and CPU benchmarks store an empty string rather than NULL,
+# so emptiness is the signal -- not a naming convention like "GPU_*", which
+# would be one more thing to keep in step as benchmarks are added. Both halves
+# of the test are kept: the column is non-NULL throughout results.db today,
+# and a predicate that leaned on that would make a NULL invisible if one ever
+# appeared.
+GPU_ROWS = "gpu_id IS NOT NULL AND gpu_id <> ''"
+
+
 def _cap_predicate(cap_mode):
     """The SQL for one cap mode. Defined here and nowhere else: a page that
     wrote its own cap filter would be a second definition to keep in step."""
@@ -80,6 +90,31 @@ def _cap_predicate(cap_mode):
 def _in_clause(column, values, where, params):
     where.append(f"{column} IN ({','.join(['?'] * len(values))})")
     params.extend(values)
+
+
+def _bound_epoch(value, edge):
+    """One date bound as the UTC epoch second the query will compare against.
+
+    Takes a `date` or a `datetime`, because the filter bar produces either: a
+    date with its time box left blank stays a date, and one with a time typed
+    into it arrives here as a datetime. A date is combined with `edge` --
+    time.min for a lower bound, time.max for an upper one -- so a date-only
+    filter spans its whole day exactly as it did before the time boxes
+    existed. A datetime is the instant the reader named, and `edge` has
+    nothing to say about it.
+
+    The isinstance test names datetime rather than date because datetime is a
+    subclass of date: the other order would treat every datetime as a date
+    and throw the time of day away.
+
+    tzinfo is pinned to UTC only when the value is naive, which every value
+    the widgets produce is. An already-aware value keeps its own offset --
+    overwriting it would silently move the instant a caller asked for.
+    """
+    moment = value if isinstance(value, datetime) else datetime.combine(value, edge)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp())
 
 
 def _add_date_bounds(where, params, date_from, date_to):
@@ -98,34 +133,45 @@ def _add_date_bounds(where, params, date_from, date_to):
     is running the dashboard (verified: 2025-09-26 returns 442 rows read as
     Europe/Berlin local time vs. 654 read as UTC). Pinning tzinfo explicitly
     makes the bounds deterministic regardless of host TZ.
+
+    A bound carrying a time of day is an instant rather than a day, and
+    _bound_epoch is where the two shapes meet. The whole-day fallback lives
+    there too, which is why a date-only filter returns exactly the rows it
+    always did.
     """
     if date_from is None and date_to is None:
         return
     where.append("epoch_timestamp > 0")
     if date_from is not None:
         where.append("epoch_timestamp >= ?")
-        params.append(
-            int(datetime.combine(date_from, time.min, tzinfo=timezone.utc).timestamp())
-        )
+        params.append(_bound_epoch(date_from, time.min))
     if date_to is not None:
         where.append("epoch_timestamp <= ?")
-        params.append(
-            int(datetime.combine(date_to, time.max, tzinfo=timezone.utc).timestamp())
-        )
+        params.append(_bound_epoch(date_to, time.max))
 
 
 def is_valid_date_range(date_from, date_to):
+    """True unless the lower bound falls after the upper one.
+
+    Compares through _bound_epoch rather than comparing the values as given:
+    with time boxes in the bar one side can be a `date` and the other a
+    `datetime`, and Python refuses to order those. Converting both to the
+    epoch seconds the query will actually use also means this answers the
+    question the query asks rather than a similar one -- a same-day window
+    running 18:00 to 09:00 is rejected, which a date-only comparison could
+    not see.
+    """
     if date_from is not None and date_to is not None:
-        return date_from <= date_to
+        return _bound_epoch(date_from, time.min) <= _bound_epoch(date_to, time.max)
     return True
 
 
 @st.cache_data(ttl=300)
 def get_rows(cap_mode, partitions, benchmarks, nodes=None, power_caps=None,
              date_from=None, date_to=None):
-    """Every page's query. The WHERE clause has the same shape on all six
-    pages, so six per-page query functions would be six copies of one thing --
-    and six places for the cap predicate to drift.
+    """Every page's query. The WHERE clause has the same shape on every
+    page, so a per-page query function would be nine copies of one thing --
+    and nine places for the cap predicate to drift.
 
     Returns every column any page reads, including the two cap columns: the
     Powercap page groups by gpu_power_cap and the others use them for nothing,
@@ -193,18 +239,39 @@ def _distinct(cap_mode, column, filters, extra=None):
 # changes as the cluster is re-benchmarked, so it is read, never enumerated.
 
 
+def _row_kind(pairs_only, gpu_only):
+    """The extra predicate for a lookup that wants one kind of row.
+
+    pairs_only and gpu_only narrow to different subjects -- a measurement of
+    a link between two machines, and a measurement of one GPU inside one
+    machine -- so they are separate flags rather than one mode string. They
+    are also mutually exclusive in practice: OSU reports a comma-joined
+    node_name and no gpu_id. Combining them is not rejected, because a
+    benchmark that did both would be a real thing to look at rather than an
+    error; it simply returns nothing today.
+    """
+    predicates = []
+    if pairs_only:
+        predicates.append(PAIR_ROWS)
+    if gpu_only:
+        predicates.append(GPU_ROWS)
+    if not predicates:
+        return None
+    return " AND ".join(predicates)
+
+
 @st.cache_data(ttl=300)
-def get_partitions(cap_mode, pairs_only=False):
+def get_partitions(cap_mode, pairs_only=False, gpu_only=False):
     return _distinct(
-        cap_mode, "partition", {}, extra=PAIR_ROWS if pairs_only else None
+        cap_mode, "partition", {}, extra=_row_kind(pairs_only, gpu_only)
     )
 
 
 @st.cache_data(ttl=300)
-def get_benchmarks(cap_mode, partitions=(), pairs_only=False):
+def get_benchmarks(cap_mode, partitions=(), pairs_only=False, gpu_only=False):
     return _distinct(
         cap_mode, "benchmark_name", {"partition": partitions},
-        extra=PAIR_ROWS if pairs_only else None,
+        extra=_row_kind(pairs_only, gpu_only),
     )
 
 
@@ -237,9 +304,10 @@ def get_power_caps(cap_mode, partitions=(), benchmarks=()):
 def get_gpu_ids(cap_mode, partitions=(), benchmarks=()):
     """Distinct GPU ids that actually reported. Empty for a CPU benchmark,
     which stores an empty string rather than NULL -- that emptiness is how the
-    Node page knows there are no per-GPU rows to collapse."""
+    Node page knows there are no per-GPU rows to collapse, and it is the same
+    condition GPU_ROWS names for the whole GPU page."""
     return _distinct(
         cap_mode, "gpu_id",
         {"partition": partitions, "benchmark_name": benchmarks},
-        extra="gpu_id IS NOT NULL AND gpu_id <> ''",
+        extra=GPU_ROWS,
     )
