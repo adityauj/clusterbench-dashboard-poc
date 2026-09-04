@@ -23,6 +23,7 @@ SPEC = filters.Spec(
     node="multi",
     benchmark="single",
     dates=True,
+    exclude_jobs=True,
     zero_toggle=True,
     required=("partition", "benchmark"),
 )

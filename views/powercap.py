@@ -26,6 +26,7 @@ SPEC = filters.Spec(
     benchmark="single",
     power_cap="multi",
     dates=True,
+    exclude_jobs=True,
     zero_toggle=True,
     required=("partition", "benchmark"),
 )

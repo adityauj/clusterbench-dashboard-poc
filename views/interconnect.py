@@ -22,6 +22,7 @@ SPEC = filters.Spec(
     partition="single",
     benchmark="single",
     dates=True,
+    exclude_jobs=True,
     top_x=True,
     pairs_only=True,
     required=("partition", "benchmark"),

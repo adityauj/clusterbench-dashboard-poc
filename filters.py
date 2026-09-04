@@ -7,6 +7,7 @@ import streamlit as st
 
 import db
 import health
+import jobs
 
 PARTITION_KEY = "filter_partitions"
 BENCHMARK_KEY = "filter_benchmarks"
@@ -20,6 +21,7 @@ POWER_CAP_KEY = "filter_power_caps"
 TOP_X_KEY = "filter_top_x"
 SHOW_ZEROS_KEY = "filter_show_zeros"
 COHORT_KEY = "filter_cohort"
+EXCLUDE_JOBS_KEY = "filter_exclude_jobs"
 
 # How many nodes or links a ranking chart shows. Ten fits on screen beside a
 # timeline; the ceiling exists so a partition with a thousand nodes cannot be
@@ -84,6 +86,12 @@ class Spec:
     defaults, so unlike the other widgets none is ever absent from a selection
     and none belongs in `required`.
 
+    exclude_jobs adds the job-id box under the bar. Every page declares it,
+    the way every page declares dates -- a default of True would work and
+    save ten lines, but every other widget in the bar is opted into
+    explicitly, and one that appeared by magic would be one more thing to
+    remember when a page is added.
+
     The session-state keys are module constants shared by every page, so a
     Partition chosen on one page survives a switch to another, and one page
     can hand off to another simply by writing them (see seed()).
@@ -101,6 +109,7 @@ class Spec:
     gpu_only: bool = False
     zero_toggle: bool = False
     cohort_toggle: bool = False
+    exclude_jobs: bool = False
     required: tuple = ()
 
 
@@ -325,6 +334,14 @@ def get_selection(spec):
     the selection keeps exactly two date keys, which is what leaves
     db.get_rows's signature and all ten views' calls to it untouched.
     """
+    # Parsed here rather than in the guard or in the pages: this is already
+    # the function that turns widget state into values, and parsing once per
+    # run is what stops the guard and the filter reading the same text and
+    # disagreeing about what it says.
+    exclude_ranges, exclude_error = (
+        jobs.parse(st.session_state.get(EXCLUDE_JOBS_KEY, ""))
+        if spec.exclude_jobs else ((), None)
+    )
     return {
         "partition": _value(PARTITION_KEY, spec.partition),
         "benchmark": _value(BENCHMARK_KEY, spec.benchmark),
@@ -367,6 +384,10 @@ def get_selection(spec):
             st.session_state.get(COHORT_KEY, health.POOLED)
             if spec.cohort_toggle else None
         ),
+        # () for a page that declares no box, so the shared session key
+        # cannot leak an exclusion into a page that never offered one.
+        "exclude_jobs": exclude_ranges,
+        "exclude_jobs_error": exclude_error,
     }
 
 
@@ -495,6 +516,15 @@ def render(spec):
         for column, name in zip(columns, row):
             with column:
                 _render_slot(name, spec, options)
+
+    # Its own full-width row rather than a slot in the bar, and no st.columns
+    # around it -- equal columns would leave it about a tenth of the page
+    # wide, too narrow to read a range string back and check it. Always
+    # visible for the other half of the reason: an exclusion is a filter that
+    # removes data, and one hidden behind a collapsed expander is one a
+    # reader forgets they set.
+    if spec.exclude_jobs:
+        _render_slot("exclude_jobs", spec, options)
 
 
 def _input_slots(spec):
@@ -658,6 +688,16 @@ def _render_slot(name, spec, options):
                 "compares a run only with runs from around the same time, "
                 "which cancels both — but then a regression affecting every "
                 "node at once leaves nobody standing out."
+            ),
+        )
+    elif name == "exclude_jobs":
+        st.text_input(
+            "Exclude job IDs", key=EXCLUDE_JOBS_KEY,
+            placeholder="2100-2200,2300,2400-2500",
+            help=(
+                "Job ids and inclusive ranges, comma separated. Those runs "
+                "are dropped from every chart, the statistics and the "
+                "exported file. Leave it empty to keep everything."
             ),
         )
     elif name == "refresh":

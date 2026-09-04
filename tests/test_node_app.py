@@ -230,7 +230,9 @@ def test_there_is_no_separate_node_search_box():
     _select(at, partition, benchmark, node)
 
     assert not at.exception
-    assert at.text_input.values == []
+    # The exclusion box is the only text input in the bar; the node search
+    # field this test exists for is still gone.
+    assert [box.label for box in at.text_input] == ["Exclude job IDs"]
 
 
 def test_every_node_is_offered_rather_than_a_capped_slice():

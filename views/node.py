@@ -20,6 +20,7 @@ SPEC = filters.Spec(
     node="single",
     benchmark="single",
     dates=True,
+    exclude_jobs=True,
     gpu_median_toggle=True,
     zero_toggle=True,
     required=("partition", "node", "benchmark"),

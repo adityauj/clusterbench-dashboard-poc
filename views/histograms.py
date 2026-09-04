@@ -17,6 +17,7 @@ GROUP_COLUMN = "group"
 
 SPEC = filters.Spec(
     cap_mode="no_cap", partition="multi", benchmark="multi", dates=True,
+    exclude_jobs=True,
     zero_toggle=True,
     required=("partition", "benchmark"),
 )
