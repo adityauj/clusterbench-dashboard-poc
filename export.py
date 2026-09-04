@@ -139,6 +139,30 @@ def _dates(selection):
     return f"{lower}_to_{upper}"
 
 
+def _excluded(selection):
+    """The job-id exclusion as a filename fragment, or None when there is none.
+
+    Ranges read the way they were typed -- "2100-2200", a lone id bare -- and
+    are joined with underscores, since the hyphen is already spoken for
+    inside a range.
+
+    Bounded like every other filter fragment: past MAX_NAMED_VALUES ranges it
+    names the first few and counts the rest, so a reader excluding twenty
+    batches still gets a name a filesystem will accept.
+    """
+    ranges = selection.get("exclude_jobs") or ()
+    if not ranges:
+        return None
+    named = [
+        str(lower) if lower == upper else f"{lower}-{upper}"
+        for lower, upper in ranges[:MAX_NAMED_VALUES]
+    ]
+    remaining = len(ranges) - len(named)
+    if remaining:
+        named.append(f"and{remaining}more")
+    return "excl" + "_".join(named)
+
+
 def filename(page, selection):
     """What the downloaded file is called.
 
@@ -155,6 +179,10 @@ def filename(page, selection):
     uncapped one. The chosen cap levels are spelled out after the widgets that
     do appear, since they are the one filter whose bare integers say nothing
     on their own.
+
+    The exclusion comes last because it is the one filter that says what is
+    *not* in the file, and reading it after the window that says what is
+    keeps the name in the order the bar is in.
     """
     parts = [PREFIX, _clean(page)]
     for name in NAMED_FILTERS:
@@ -167,6 +195,9 @@ def filename(page, selection):
     dates = _dates(selection)
     if dates:
         parts.append(_clean(dates))
+    excluded = _excluded(selection)
+    if excluded:
+        parts.append(_clean(excluded))
     return "-".join(parts) + ".csv"
 
 

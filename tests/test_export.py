@@ -118,7 +118,7 @@ def _selection(**overrides):
     """A selection in the shape filters.get_selection returns."""
     base = {
         "partition": None, "benchmark": None, "node": None, "power_cap": None,
-        "date_from": None, "date_to": None,
+        "date_from": None, "date_to": None, "exclude_jobs": (),
     }
     base.update(overrides)
     return base
@@ -255,3 +255,35 @@ def test_a_window_can_be_dated_on_one_side_and_timed_on_the_other():
         ),
     )
     assert name.endswith("-2026-01-01_to_2026-01-31T18-30.csv")
+
+
+def test_the_exclusion_is_in_the_filename():
+    """Two exports of the same filtered view produce the same name, and a
+    view with a batch excluded is a different view."""
+    name = export.filename(
+        "timeline",
+        _selection(
+            partition="a100", benchmark="HPL",
+            exclude_jobs=((2100, 2200), (2300, 2300)),
+        ),
+    )
+    assert name == "clusterbench-timeline-a100-HPL-excl2100-2200_2300.csv"
+
+
+def test_no_exclusion_leaves_nothing_behind_in_the_filename():
+    name = export.filename("timeline", _selection(partition="a100"))
+    assert "excl" not in name
+
+
+def test_a_wide_exclusion_names_the_first_few_and_counts_the_rest():
+    """Bounded like every other filter fragment: twenty batches would
+    otherwise build a name longer than a filesystem accepts."""
+    name = export.filename(
+        "timeline",
+        _selection(
+            exclude_jobs=(
+                (1, 2), (10, 20), (30, 40), (50, 60), (70, 80),
+            ),
+        ),
+    )
+    assert name.endswith("-excl1-2_10-20_30-40_and2more.csv")
