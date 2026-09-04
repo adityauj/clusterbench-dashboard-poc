@@ -237,3 +237,24 @@ def test_ambiguous_cap_rows_are_dropped_and_reported():
     assert any(
         "cross product" in c.value for c in at.caption
     )
+
+
+def test_an_exclusion_that_empties_the_sweep_says_it_was_the_exclusion():
+    """This page empties for three different reasons and each has its own
+    message. Blaming an exclusion on the date window would send the reader to
+    clear a filter they never set."""
+    partition, benchmark = _swept()
+    at = _select(_run_app(), partition, benchmark)
+
+    swept = db.get_rows("capped", (partition,), (benchmark,))
+    lowest = int(swept["job_id"].min())
+    highest = int(swept["job_id"].max())
+
+    at.text_input(key="filter_exclude_jobs").set_value(f"{lowest}-{highest}")
+    at.run(timeout=60)
+
+    assert not at.exception
+    assert [w.value for w in at.warning] == [
+        "Every swept run in this selection is in the excluded job ids. "
+        "Clear the exclusion box to see the sweep."
+    ]

@@ -7,7 +7,9 @@ import charts
 import db
 import export
 import filters
+import jobs
 import metrics
+import panels
 import stats
 
 # The only page that reads the capped slice, and it reads nothing else. The
@@ -81,6 +83,13 @@ else:
             logging.exception("Failed to read results.db")
             st.error("Couldn't read results.db, retry in a moment.")
         else:
+            # Before stats.unfanned, so an excluded run cannot make a
+            # surviving run's cap label look ambiguous by leaving its
+            # measurements behind, and before the export button takes
+            # `frame`.
+            swept, excluded = jobs.exclude(swept, selection["exclude_jobs"])
+            panels.exclusion_note(excluded)
+
             # Rows whose cap level cannot be trusted are dropped before
             # anything is drawn. Grouping by a label that carries every
             # measurement produces six identical violins that look like a
@@ -107,6 +116,18 @@ else:
                         "runs whose cap level is usable carry no timestamp "
                         "(stored as 0), and a date filter excludes those. "
                         "Clear both dates to see the sweep."
+                    )
+                elif excluded.rows:
+                    # Third reason this page can be empty, and each has its
+                    # own message: a reader told "no data for this selection"
+                    # would go looking at the filters they can see rather
+                    # than the exclusion they just typed. The date window
+                    # stays ahead of it, because on this slice any window
+                    # empties the page whatever else is set, which makes it
+                    # the more complete explanation when both are true.
+                    st.warning(
+                        "Every swept run in this selection is in the excluded "
+                        "job ids. Clear the exclusion box to see the sweep."
                     )
                 elif dropped:
                     st.warning(
