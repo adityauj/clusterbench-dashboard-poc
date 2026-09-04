@@ -221,3 +221,37 @@ def test_two_pages_over_one_selection_do_not_collide():
     assert export.filename("powercap", selection) != export.filename(
         "timeline", selection
     )
+
+
+def test_a_time_of_day_is_in_the_filename():
+    """Two exports of the same filtered view must still produce the same
+    name, and a window narrowed to an afternoon is a different view."""
+    name = export.filename(
+        "timeline",
+        _selection(
+            date_from=datetime.datetime(2026, 1, 1, 14, 0),
+            date_to=datetime.datetime(2026, 1, 31, 18, 30),
+        ),
+    )
+    assert name.endswith("-2026-01-01T14-00_to_2026-01-31T18-30.csv")
+
+
+def test_the_time_is_written_without_a_colon():
+    """A colon is illegal in a Windows filename, and a name a reader cannot
+    keep defeats the point of building it from the selection."""
+    name = export.filename(
+        "timeline", _selection(date_from=datetime.datetime(2026, 1, 1, 14, 0))
+    )
+    assert ":" not in name
+
+
+def test_a_window_can_be_dated_on_one_side_and_timed_on_the_other():
+    """The bar allows it: a date with its time box blank stays a date."""
+    name = export.filename(
+        "timeline",
+        _selection(
+            date_from=datetime.date(2026, 1, 1),
+            date_to=datetime.datetime(2026, 1, 31, 18, 30),
+        ),
+    )
+    assert name.endswith("-2026-01-01_to_2026-01-31T18-30.csv")

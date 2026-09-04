@@ -1,6 +1,6 @@
 """The CSV export button every page carries.
 
-One button, one file shape, on all seven pages: the rows behind what is on
+One button, one file shape, on all nine pages: the rows behind what is on
 screen, written with results.db's own column names in results.db's own order
 (db.ROW_COLUMNS). Anything a page added for its own drawing is dropped -- the
 Histograms `group` label, the Interconnect `node_a`/`node_b`/`link` split --
@@ -29,6 +29,8 @@ selection the dashboard can make, every partition crossed with every benchmark
 frame on every rerun to discover whether it had changed, which is not
 obviously cheaper than re-encoding it.
 """
+import datetime
+
 import streamlit as st
 
 import db
@@ -107,6 +109,22 @@ def _fragment(value):
     return "-".join(part for part in named if part)
 
 
+def _bound_text(value):
+    """One date bound as a filename fragment.
+
+    A bare date reads as the day it is. A bound carrying a time of day reads
+    as the instant, with a "T" between the two halves and a hyphen inside the
+    clock: a colon is illegal in a Windows filename, and str(datetime) would
+    reach _clean as a space and two colons and come back as underscores.
+
+    datetime is tested for first because it is a subclass of date -- the
+    other order would format every instant as a bare day.
+    """
+    if isinstance(value, datetime.datetime):
+        return value.strftime("%Y-%m-%dT%H-%M")
+    return value.strftime("%Y-%m-%d")
+
+
 def _dates(selection):
     """The date window as a filename fragment, or None when neither bound is
     set. An open end reads "start" or "end" rather than being omitted, so that
@@ -116,7 +134,9 @@ def _dates(selection):
     date_to = selection.get("date_to")
     if date_from is None and date_to is None:
         return None
-    return f"{date_from or 'start'}_to_{date_to or 'end'}"
+    lower = _bound_text(date_from) if date_from is not None else "start"
+    upper = _bound_text(date_to) if date_to is not None else "end"
+    return f"{lower}_to_{upper}"
 
 
 def filename(page, selection):
