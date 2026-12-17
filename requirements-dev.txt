@@ -1,0 +1,5 @@
+# Development and test tools on top of the runtime pins. The container image
+# installs requirements.txt only.
+-r requirements.txt
+pytest==9.1.1
+moto[s3]==5.2.7

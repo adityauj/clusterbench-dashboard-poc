@@ -1,0 +1,19 @@
+# Example deployment. Mount the directory holding results.db, not the file:
+# a single-file bind mount pins the inode, and a collector that replaces the
+# file by rename would leave the container reading the old one forever.
+services:
+  dashboard:
+    image: ghcr.io/adityauj/clusterbench-dashboard-poc:0.1.0
+    ports:
+      - "8501:8501"
+    volumes:
+      - /srv/clusterbench:/data:ro
+      - state:/state
+    environment:
+      # Read only when the account store has no admin yet.
+      ADMIN_INITIAL_PASSWORD: ${ADMIN_INITIAL_PASSWORD:-Admin123}
+    restart: unless-stopped
+
+volumes:
+  # Holds users.db. Without it, accounts reset on every restart.
+  state:

@@ -2,7 +2,7 @@ streamlit==1.61.0
 duckdb==1.5.5
 plotly==6.9.0
 pandas==3.0.5
-pytest==9.1.1
+boto3==1.45.2
 
 # Transitive pin, not a direct dependency. Streamlit 1.61.0 requires starlette
 # without an upper bound, but its gzip middleware subclasses starlette's

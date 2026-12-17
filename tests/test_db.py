@@ -657,3 +657,14 @@ def test_gpu_only_and_pairs_only_are_independent_flags():
     gpu = set(db.get_partitions("no_cap", gpu_only=True))
     pairs = set(db.get_partitions("no_cap", pairs_only=True))
     assert gpu != pairs
+
+
+def test_queries_open_the_file_the_source_resolves(con, monkeypatch):
+    import source
+
+    monkeypatch.setattr(db, "RESULTS_DB_PATH", "s3://bench/results.db")
+    monkeypatch.setattr(
+        source, "local_path",
+        lambda location: str(con) if location == "s3://bench/results.db" else location,
+    )
+    assert "a100" in db.get_partitions("no_cap")

@@ -8,6 +8,7 @@ import streamlit as st
 import db
 import health
 import jobs
+import source
 
 PARTITION_KEY = "filter_partitions"
 BENCHMARK_KEY = "filter_benchmarks"
@@ -702,7 +703,12 @@ def _render_slot(name, spec, options):
         )
     elif name == "refresh":
         if st.button("Refresh", key="filter_refresh"):
+            # Re-fetch an S3 location (a local path is a no-op), then drop the
+            # cached query results and rerun, so app.py's data-source check
+            # shows the outcome -- including a failed refresh -- at the top.
+            source.refresh(db.RESULTS_DB_PATH)
             st.cache_data.clear()
+            st.rerun()
 
 
 def _selection_widget(label, key, cardinality, options):

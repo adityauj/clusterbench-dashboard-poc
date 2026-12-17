@@ -26,7 +26,23 @@ assertion after the follow-up run below, not from switch_page itself -- a
 bad or missing st.Page path would leave the title reading "Histograms" (the
 default) instead of "Node".
 """
+import pytest
 from streamlit.testing.v1 import AppTest
+
+from authfixture import ready_admin, sign_in, use_temp_store
+
+
+@pytest.fixture(autouse=True)
+def _signed_in_store(monkeypatch, tmp_path):
+    # app.py signs a visitor in before any page runs. These tests are about
+    # the router and the pages, so each one starts signed in as an admin
+    # against a throwaway account store. They still read the real results.db.
+    use_temp_store(monkeypatch, tmp_path)
+
+
+def _signed_in_app():
+    return sign_in(AppTest.from_file("../app.py"), ready_admin())
+
 
 # Every page, so the filter-bar assertions below cover the shared code on all
 # of them at once -- a per-page override of a bar that is supposed to look the
@@ -85,7 +101,7 @@ def _page(at, path):
 
 
 def test_app_boots_to_histograms_by_default():
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
 
     assert not at.exception
@@ -97,7 +113,7 @@ def test_the_node_page_is_reachable_through_navigation():
     boots -- the exact failure mode (a bad st.Page path) that no other test
     catches.
     """
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
 
     at = at.switch_page("views/node.py")
@@ -116,7 +132,7 @@ def test_every_registered_page_is_reachable_through_navigation():
     deriving them from the same list under test would pass just as happily if
     that list were empty.
     """
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
 
     for path, title in [
@@ -181,7 +197,7 @@ def test_the_plot_config_reaches_the_rendered_chart():
     # charts -- and this test would fail for a reason unrelated to the config.
     partition, benchmark = dbshapes.combination()
 
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
     at = at.switch_page("views/histograms.py")
     at.session_state["filter_partitions"] = [partition]
@@ -204,7 +220,7 @@ def test_every_page_renders_its_filter_bar_as_equal_columns():
     to a second row on 2026-08-08, and a row nobody asserts over is a row free
     to drift.
     """
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
 
     for path in PAGE_PATHS:
@@ -222,7 +238,7 @@ def test_the_two_filter_rows_are_cut_to_the_same_width():
     """A switch is meant to line up under a filter box and be the same width
     as one. Two rows cut independently would put a toggle at whatever width
     its own row happened to divide into."""
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
 
     for path in PAGE_PATHS:
@@ -238,7 +254,7 @@ def test_the_switches_sit_on_their_own_row_below_the_filters():
     So the boxes, the dates and the buttons take the first row and the
     switches take the second.
     """
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
 
     for path in PAGE_PATHS:
@@ -267,7 +283,7 @@ def test_a_page_that_declares_no_switches_renders_only_one_filter_row():
     would visibly do nothing and the page does not declare one. An empty
     second row would be a band of whitespace explaining itself to nobody.
     """
-    at = AppTest.from_file("../app.py")
+    at = _signed_in_app()
     at.run(timeout=30)
 
     page = _page(at, "views/interconnect.py")
