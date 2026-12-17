@@ -5,6 +5,8 @@ import pandas as pd
 import plotly.colors
 import plotly.graph_objects as go
 
+import gpu
+import pairs
 import stats
 
 BIN_COUNT = 50
@@ -59,11 +61,35 @@ ROLLING_WINDOW = 5
 ROLLING_LINE_COLOR = "#21918c"          # viridis mid-teal
 BAND_COLOR = "rgba(68, 1, 84, 0.15)"    # viridis dark, translucent
 
+# One cell of the GPU page's grid. Five columns wide and ten rows to a page,
+# so the height is the budget the whole grid is spent from rather than a
+# preference: at 260px a full page is roughly three screens of scrolling,
+# which is about as much as a ranking is worth walking down.
+GPU_CELL_HEIGHT = 260
+
+# The run where a GPU stepped outside the band. Red rather than another
+# viridis sample, because it is the one mark on the cell that is not a GPU --
+# giving it a scale colour would make it read as a ninth GPU.
+FLAG_MARKER_COLOR = "#d62728"
+
+# Trace names the GPU page's tests and hover both read. Named constants
+# rather than literals in two places: a renamed trace that only broke the
+# hover would be invisible until someone moused over the right pixel.
+REFERENCE_NAME = "reference"
+BAND_NAME = "threshold band"
+FLAG_NAME = "outside the band"
+
 # The one deliberate departure from viridis in this dashboard. A correlation
 # coefficient is diverging -- -1 and +1 are opposite findings and 0 is neither
 # -- and a sequential scale renders them as merely two different colours.
 # RdBu centred on 0 makes the sign readable without consulting the number.
 CORRELATION_COLORSCALE = "RdBu"
+
+# How many categories a link matrix will print tick labels for before it
+# stops. A node name on every one of 246 columns renders as a grey smear that
+# reads as a broken axis; past this the names live in the hover instead, and
+# the page says so rather than leaving the axes looking unlabelled by accident.
+HEATMAP_TICK_LIMIT = 25
 
 # What a cell, panel or bar says when the statistic behind it is undefined:
 # a constant column has no correlation, and a metric that reads zero
@@ -108,6 +134,68 @@ _STATS_BLOCK_RIGHT = dict(
 )
 
 
+def bin_edges(df, metric_column):
+    """The edges build_distribution bins that metric's bars on.
+
+    Public because a reader clicking a bar asks "which nodes are in here",
+    and answering that means knowing where the bar starts and ends. One
+    definition, used by the builder and by bin_rows below, so the bar a click
+    lands on and the rows the panel lists cannot come from two different
+    binnings.
+
+    Edges span every value in the selection, zeros included, because zeros
+    remain in the chart. An explicit count, not numpy's 'auto':
+    Freedman-Diaconis on 40k rows yields hundreds of bins, which turns the
+    shape into noise and makes the per-bar colour meaningless. See bin_count
+    for why the count is not simply fixed at fifty.
+    """
+    return np.histogram_bin_edges(
+        df[metric_column].to_numpy(dtype="float64"), bins=bin_count(len(df))
+    )
+
+
+def bin_rows(df, metric_column, index, group_column=None, group_name=None,
+             hide_zeros=False):
+    """The rows drawn inside one histogram bar.
+
+    `index` is the bar's own position, which is the bin's position -- Plotly
+    reports it as point_index on a click, so nothing here compares a float
+    against a bin centre and there is no equality on binned arithmetic to get
+    wrong.
+
+    hide_zeros is applied and the edges are taken before any group is picked
+    out, exactly as build_distribution does it, because that is what the bars
+    on screen were binned against. Only then does group_name narrow to the
+    clicked bar's own overlay: with several groups overlaid one bar belongs to
+    one of them, and returning every group's rows in that value range would
+    answer a question nobody asked. group_name=None means "every group",
+    which is what a single-group chart's bars report.
+
+    The last bin owns its right edge and every other bin is half-open, as
+    numpy's own histogram does it -- otherwise the largest reading in the
+    selection belongs to no bar at all. An index outside the bins gives an
+    empty frame rather than raising: a selection surviving a filter change is
+    a normal state on a rerun, not a bug.
+    """
+    if hide_zeros:
+        df = _drop_zeros(df, (metric_column,))
+    if df.empty:
+        return df
+
+    edges = bin_edges(df, metric_column)
+    if not 0 <= index < len(edges) - 1:
+        return df.head(0)
+
+    low, high = edges[index], edges[index + 1]
+    values = df[metric_column]
+    last = index == len(edges) - 2
+    inside = (values >= low) & ((values <= high) if last else (values < high))
+    rows = df[inside]
+    if group_column is not None and group_name is not None:
+        rows = rows[rows[group_column] == group_name]
+    return rows
+
+
 def build_distribution(df, metric_column, label, group_column=None,
                        hide_zeros=False):
     """Builds one metric's distribution figure with its median(s) and fluctuation.
@@ -136,14 +224,7 @@ def build_distribution(df, metric_column, label, group_column=None,
         if df.empty:
             return _no_data_figure(label, f"{NO_DATA_TEXT} — every row read 0")
 
-    # Edges span every value in the selection, zeros included, because zeros
-    # remain in the chart. An explicit count, not numpy's 'auto': Freedman-
-    # Diaconis on 40k rows yields hundreds of bins, which turns the shape into
-    # noise and makes the per-bar colour meaningless. See bin_count for why
-    # the count is not simply fixed at fifty.
-    edges = np.histogram_bin_edges(
-        df[metric_column].to_numpy(dtype="float64"), bins=bin_count(len(df))
-    )
+    edges = bin_edges(df, metric_column)
     centers = (edges[:-1] + edges[1:]) / 2
     widths = np.diff(edges)
 
@@ -170,6 +251,13 @@ def build_distribution(df, metric_column, label, group_column=None,
                 name=name,
                 opacity=0.75,
                 marker=dict(color=color),
+                # The group's own name on every bar of its trace. A click
+                # reports customdata, so the bar itself says which overlay it
+                # belongs to -- reading it off the trace's position in the
+                # figure would be a second, silent copy of _groups' sort
+                # order. Absent on the single-group trace below, where "which
+                # overlay" has no answer to give.
+                customdata=[name] * len(centers),
                 hovertemplate=f"{name}<br>%{{x:,.1f}}<br>count %{{y}}<extra></extra>",
             ))
     else:
@@ -908,3 +996,241 @@ def _gpu_ids(frame):
     on a GPU can't be placed on a per-GPU statistic either.
     """
     return sorted(v for v in frame["_gpu"].unique() if v)
+
+
+def build_node_bars(rows, label, value_suffix=""):
+    """One vertical bar per node: its median, whiskered to its min and max.
+
+    The bar is the median and the whisker the full range of that node's real
+    readings. Both, not just the median: a node that is merely slow and a node
+    that is swinging between fast and stopped have the same median and are the
+    same bar without the whisker, and telling those two apart is most of what a
+    per-node view is for.
+
+    `rows` arrives in the order it is to be drawn -- see stats.group_spread,
+    which returns name order, and the Cluster page, which reorders it once for
+    every chart on the page. Nothing is sorted here: five charts sorting
+    themselves independently would put the same node in five different places
+    and make reading down a column meaningless.
+
+    Bars are coloured by value along viridis, which is redundant with height
+    and deliberately so. At one bar per node the chart is hundreds of bars
+    wide and the eye reads a colour gradient across it long before it compares
+    two heights that are three hundred pixels apart.
+
+    The value axis starts at zero, for the reason build_multi_node_timeline
+    records: these are absolute medians, and an axis fitted to them magnifies
+    a difference of a percent between two nodes into the full height of the
+    panel. A node drawn at exactly zero reported no reading at all -- see the
+    Cluster page, which adds those under "Show zeros" and says how many.
+
+    No layout title, unlike every other builder here: this chart is drawn wider
+    than the page and read by scrolling sideways, and an in-figure title
+    scrolls away with the value axis. The Cluster page prints the heading
+    outside the scrolling box, where it stays put.
+    """
+    if not rows:
+        return _no_data_figure(label)
+
+    names = [str(row["name"]) for row in rows]
+    values = [row["value"] for row in rows]
+    widest = max(values) or 1
+    colors = plotly.colors.sample_colorscale(
+        COLORSCALE, [min(abs(value) / widest, 1.0) for value in values]
+    )
+
+    fig = go.Figure(go.Bar(
+        x=names, y=values,
+        marker=dict(color=colors),
+        # Asymmetric on purpose: lo and hi are the readings themselves, not a
+        # symmetric interval around the median, and a median rarely sits in
+        # the middle of them.
+        error_y=dict(
+            type="data", symmetric=False,
+            array=[row["hi"] - row["value"] for row in rows],
+            arrayminus=[row["value"] - row["lo"] for row in rows],
+            color=MEDIAN_LINE_COLOR, thickness=1, width=2,
+        ),
+        customdata=[[row["lo"], row["hi"], row["samples"]] for row in rows],
+        hovertemplate=(
+            "%{x}<br>median %{y:,.1f}" + value_suffix
+            + "<br>min %{customdata[0]:,.1f}" + value_suffix
+            + "<br>max %{customdata[1]:,.1f}" + value_suffix
+            + "<br>%{customdata[2]:,} readings<extra></extra>"
+        ),
+        showlegend=False,
+    ))
+    fig.update_layout(
+        template="plotly_white",
+        # type="category" so a node name is never parsed as a number and
+        # reordered by value: node names here are strings like "h31-01", and
+        # the order they arrive in is the order the reader asked for.
+        xaxis=dict(type="category", title="Node", tickangle=-90, automargin=True),
+        yaxis=dict(title=label + (value_suffix or ""), rangemode="tozero"),
+        bargap=0.15,
+        # Plotly reserves room at the top for a title this figure does not
+        # carry, which inside a fixed-height scrolling box is dead space above
+        # the bars rather than empty page.
+        margin=dict(t=20),
+    )
+    return _framed(fig)
+
+
+def build_pair_heatmap(x_labels, y_labels, z, label, value_suffix=""):
+    """One measured link per cell, as a matrix of the two endpoints.
+
+    Takes what pairs.matrix returned rather than the frame, so the arithmetic
+    that decides which cell a link lands in is testable without a figure and
+    the page can report the grid's fill from the same numbers the chart drew.
+
+    Empty cells are gaps, not zeros: hoverongaps=False leaves them without a
+    hover so that "no link was measured between these two" cannot be misread
+    as "the link measured 0". That is the majority of the grid -- see
+    pairs.matrix for why this is sparse by nature and gets sparser as the
+    cluster grows.
+
+    Tick labels are dropped past HEATMAP_TICK_LIMIT categories rather than
+    drawn at one pixel each. The names are still in every cell's hover, which
+    is where a reader of a 246-column matrix was going to have to read them
+    anyway.
+
+    y is reversed so the first node sits at the top and the diagonal reads the
+    way a matrix is written, matching build_correlation_heatmap.
+    """
+    if not x_labels or not y_labels:
+        return _no_data_figure(label, f"{NO_DATA_TEXT} — every link read 0")
+
+    fig = go.Figure(go.Heatmap(
+        z=z, x=x_labels, y=y_labels,
+        colorscale=COLORSCALE,
+        hoverongaps=False,
+        hovertemplate=(
+            "%{x}" + pairs.LINK_JOINER + "%{y}<br>%{z:,.1f}"
+            + value_suffix + "<extra></extra>"
+        ),
+        colorbar=dict(title=value_suffix.strip() or None),
+    ))
+    fig.update_layout(
+        title=label,
+        template="plotly_white",
+        xaxis=dict(
+            type="category", title="First node",
+            showticklabels=len(x_labels) <= HEATMAP_TICK_LIMIT,
+            tickangle=-90,
+        ),
+        yaxis=dict(
+            type="category", title="Second node",
+            showticklabels=len(y_labels) <= HEATMAP_TICK_LIMIT,
+            autorange="reversed",
+        ),
+    )
+    return _framed(fig)
+
+
+def build_gpu_timeline(df, metric_column, label, gpu_ids, reference=None,
+                       threshold_pct=gpu.DEFAULT_THRESHOLD_PCT,
+                       hide_zeros=False):
+    """One node's GPUs over time, against the reference for each run.
+
+    A cell of the GPU page's grid: one line per GPU, the run-by-run reference
+    drawn through them, and the +/-threshold band shaded around it. A point
+    outside the band gets a red open marker, so a flagged run is findable in
+    a 260-pixel panel without hovering over it.
+
+    `gpu_ids` is the page's full, ordered id list rather than this node's, and
+    the palette is keyed on it: the grid puts five cells in a row and ten rows
+    on a page, and a colour that meant GPU0 in one cell and GPU2 in the next
+    would make the grid unreadable. A node missing a GPU therefore draws one
+    fewer trace and leaves the others' colours alone.
+
+    Every row this draws has been through gpu.usable, so zeros and rows with
+    no timestamp are absent from the traces as well as from the statistics --
+    unlike build_timeline, where the per-GPU traces plot their zeros. The
+    difference is deliberate: there, a dive to the axis is a visible fact
+    about one node the reader is already looking at; here it would be a spike
+    in one of fifty cells, and the cell's whole job is to show where a GPU sat
+    relative to a band that a zero is not meaningfully inside or outside of.
+    hide_zeros is honoured anyway, so "no chart on this page contains a zero
+    reading" stays true page-wide however the toggle is set.
+    """
+    if hide_zeros:
+        df = _drop_zeros(df, (metric_column,))
+
+    rows = gpu.usable(df, metric_column)
+    if rows.empty:
+        return _no_data_figure(label, f"{NO_DATA_TEXT} — no usable GPU reading")
+
+    frame = rows.assign(
+        _t=pd.to_datetime(rows["epoch_timestamp"], unit="s", utc=True),
+        _gpu=rows["gpu_id"].astype(str).str.strip(),
+    ).sort_values("_t")
+
+    # Sampled over the page's whole id list, then looked up by id, so the nth
+    # GPU gets the nth colour whether or not this node reported the ones
+    # before it.
+    positions = (
+        list(np.linspace(0, 1, len(gpu_ids))) if len(gpu_ids) > 1 else [0.5]
+    )
+    palette = dict(
+        zip(gpu_ids, plotly.colors.sample_colorscale(COLORSCALE, positions))
+    )
+
+    references = gpu.run_references(rows, metric_column, reference)
+    fig = go.Figure()
+
+    # Band and reference first, so the GPU traces draw over them rather than
+    # under: the band is context and the lines are the data.
+    if not references.empty:
+        ref_times = list(
+            pd.to_datetime(references["epoch_timestamp"], unit="s", utc=True)
+        )
+        ref_values = [float(v) for v in references["reference"]]
+        lo = [v * (1 - threshold_pct / 100) for v in ref_values]
+        hi = [v * (1 + threshold_pct / 100) for v in ref_values]
+        fig.add_trace(go.Scatter(
+            x=ref_times + ref_times[::-1], y=hi + lo[::-1],
+            fill="toself", fillcolor=BAND_COLOR, line=dict(width=0),
+            name=BAND_NAME, hoverinfo="skip", showlegend=False,
+        ))
+        fig.add_trace(go.Scatter(
+            x=ref_times, y=ref_values, mode="lines",
+            name=REFERENCE_NAME,
+            line=dict(dash="dash", color=MEDIAN_LINE_COLOR),
+        ))
+
+    for gpu_id in gpu_ids:
+        part = frame[frame["_gpu"] == gpu_id]
+        if part.empty:
+            continue
+        fig.add_trace(go.Scatter(
+            x=part["_t"], y=part[metric_column], mode="lines+markers",
+            name=gpu_id, line=dict(color=palette[gpu_id]),
+            marker=dict(size=5),
+        ))
+
+    deviations = gpu.run_deviations(rows, metric_column, reference)
+    if not deviations.empty:
+        flagged = deviations[deviations["worst_pct"].abs() > threshold_pct]
+        if not flagged.empty:
+            fig.add_trace(go.Scatter(
+                x=pd.to_datetime(flagged["epoch_timestamp"], unit="s", utc=True),
+                y=flagged["worst_value"], mode="markers", name=FLAG_NAME,
+                marker=dict(
+                    size=12, symbol="circle-open",
+                    color=FLAG_MARKER_COLOR, line=dict(width=2),
+                ),
+                customdata=list(
+                    zip(flagged["worst_gpu_id"], flagged["worst_pct"])
+                ),
+                hovertemplate="%{customdata[0]}: %{customdata[1]:+.1f}%<extra></extra>",
+            ))
+
+    fig.update_layout(
+        title=label,
+        template="plotly_white",
+        showlegend=False,
+        height=GPU_CELL_HEIGHT,
+        margin=dict(l=48, r=16, t=40, b=32),
+        yaxis=dict(rangemode="tozero"),
+    )
+    return _framed(fig)

@@ -347,3 +347,125 @@ def test_a_page_without_the_cohort_radio_reads_none():
 
 def test_the_cohort_is_never_required_because_it_always_has_a_value():
     assert "cohort" not in filters.KEYS
+
+
+# --- decoding a selection on a chart ---
+
+
+def _selection(points):
+    return {"selection": {"points": points}}
+
+
+def test_selected_categories_reads_the_node_names_off_the_x_axis():
+    """The Cluster page's bars are vertical, so a node name is on x -- unlike
+    the ranking bars clicked_category reads, which are horizontal."""
+    event = _selection([{"x": "h31-02", "y": 1.0}, {"x": "h31-01", "y": 2.0}])
+
+    assert filters.selected_categories(event) == ["h31-01", "h31-02"]
+
+
+def test_selected_categories_names_a_node_once_however_many_bars_were_dragged():
+    event = _selection([{"x": "a"}, {"x": "a"}, {"x": "b"}])
+
+    assert filters.selected_categories(event) == ["a", "b"]
+
+
+def test_selected_categories_is_empty_on_a_rerun_that_was_not_a_selection():
+    """The normal state of every chart on the page."""
+    assert filters.selected_categories(None) == []
+    assert filters.selected_categories({}) == []
+    assert filters.selected_categories(_selection([])) == []
+
+
+def test_selected_categories_can_read_the_other_axis():
+    event = _selection([{"y": "a"}])
+
+    assert filters.selected_categories(event, axis="y") == ["a"]
+
+
+def test_selected_bins_reads_the_bar_index_and_its_overlay():
+    """point_index is the bar's position, which is the bin's position -- so
+    nothing has to match a click's x against a bin centre."""
+    event = _selection([
+        {"point_index": 4, "customdata": ["cpu · HPL"]},
+        {"point_index": 3, "customdata": ["cpu · HPL"]},
+    ])
+
+    assert filters.selected_bins(event) == [
+        (3, "cpu · HPL"), (4, "cpu · HPL")
+    ]
+
+
+def test_selected_bins_reads_a_bare_customdata_as_well_as_a_wrapped_one():
+    """Plotly hands customdata back as the value itself for a scalar trace and
+    as a list for a per-point one; both mean the same overlay here."""
+    event = _selection([{"point_index": 0, "customdata": "one"}])
+
+    assert filters.selected_bins(event) == [(0, "one")]
+
+
+def test_selected_bins_reports_no_group_for_a_single_distribution():
+    """None means "this chart has one distribution", which charts.bin_rows
+    reads as "every group" rather than as "unknown"."""
+    event = _selection([{"point_index": 2}])
+
+    assert filters.selected_bins(event) == [(2, None)]
+
+
+def test_selected_bins_ignores_a_point_that_names_no_bar():
+    event = _selection([{"x": 1.0}, {"point_index": 1}])
+
+    assert filters.selected_bins(event) == [(1, None)]
+
+
+def test_selected_bins_is_empty_when_nothing_is_selected():
+    assert filters.selected_bins(None) == []
+    assert filters.selected_bins(_selection([])) == []
+
+
+def test_spec_defaults_gpu_only_to_false():
+    """Nine existing pages must be unaffected by a new narrowing flag."""
+    assert filters.Spec().gpu_only is False
+
+
+def test_gpu_only_spec_narrows_the_partition_options(monkeypatch):
+    """_options passes the flag down rather than filtering afterwards.
+
+    Filtering in Python after an unnarrowed read would work today and break
+    the moment the option list is cached under a key that does not include
+    the flag -- the cascade already caches per (cap_mode, pairs_only).
+    """
+    seen = {}
+
+    def fake_partitions(cap_mode, pairs_only=False, gpu_only=False):
+        seen["partitions"] = (cap_mode, pairs_only, gpu_only)
+        return ["p"]
+
+    def fake_benchmarks(cap_mode, partitions=(), pairs_only=False, gpu_only=False):
+        seen["benchmarks"] = (cap_mode, tuple(partitions), pairs_only, gpu_only)
+        return ["b"]
+
+    monkeypatch.setattr(filters.db, "get_partitions", fake_partitions)
+    monkeypatch.setattr(filters.db, "get_benchmarks", fake_benchmarks)
+
+    spec = filters.Spec(
+        partition="single", benchmark="single", gpu_only=True,
+    )
+    filters._options(spec)
+
+    assert seen["partitions"] == ("no_cap", False, True)
+    assert seen["benchmarks"][0] == "no_cap"
+    assert seen["benchmarks"][2:] == (False, True)
+
+
+def test_pairs_only_spec_still_passes_gpu_only_false(monkeypatch):
+    """The Interconnect page's own flag is not disturbed by the new one."""
+    seen = {}
+
+    def fake_partitions(cap_mode, pairs_only=False, gpu_only=False):
+        seen["partitions"] = (cap_mode, pairs_only, gpu_only)
+        return ["p"]
+
+    monkeypatch.setattr(filters.db, "get_partitions", fake_partitions)
+    filters._options(filters.Spec(partition="single", pairs_only=True))
+    assert seen["partitions"] == ("no_cap", True, False)

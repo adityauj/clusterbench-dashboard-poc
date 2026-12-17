@@ -1,4 +1,4 @@
-"""AppTest coverage for the export button, on all seven pages at once.
+"""AppTest coverage for the export button, on all nine pages at once.
 
 export.py's own shaping is unit-tested in test_export.py against constructed
 frames. What this file pins is the wiring: that every page renders the button,
@@ -22,9 +22,17 @@ nothing here is hardcoded.
 # page script that is the first thing to pull `filters` in raises
 # "partially initialized module" on the shadowed import. Importing the root
 # modules here at collection time puts the right ones in sys.modules first.
+#
+# views/gpu.py shadows the root gpu.py the same way, and charts.py imports
+# that one. The failure is louder and later than health's: the page renders,
+# then charts.build_gpu_timeline reaches for gpu.DEFAULT_THRESHOLD_PCT on the
+# page script and raises AttributeError, because a Streamlit page module has
+# no such constant. Two collisions is a pattern rather than an accident --
+# every page named after the module it drives will do this.
 import db
 import export
 import filters
+import gpu  # noqa: F401  -- imported for the shadowing reason above
 import health  # noqa: F401  -- imported for the shadowing reason above
 import metrics
 import pairs
@@ -160,6 +168,20 @@ def _setup_node(at):
     return {"partition": partition, "benchmark": benchmark, "node": node}
 
 
+def _setup_gpu(at):
+    """The GPU page's own subject matter: a combination reporting GPU ids.
+
+    _setup_histograms' combination would do for most pages, but this one
+    narrows its option lists to db.GPU_ROWS, and _choose asserts the value it
+    picked actually landed -- so a CPU benchmark chosen here would fail on the
+    selection rather than on the export.
+    """
+    partition, benchmark = dbshapes.combination(gpu_only=True)
+    _choose(at, filters.PARTITION_KEY, partition)
+    _choose(at, filters.BENCHMARK_KEY, benchmark)
+    return {"partition": partition, "benchmark": benchmark}
+
+
 def _setup_pairs(at):
     partition, benchmark = dbshapes.combination(pairs_only=True)
     _choose(at, filters.PARTITION_KEY, partition)
@@ -195,12 +217,15 @@ def _pair_rows(chosen):
 
 PAGES = [
     ("histograms", _setup_histograms, _uncapped_rows),
+    ("cluster", _setup_histograms, _uncapped_rows),
     ("node", _setup_node, _uncapped_rows),
     ("correlation", _setup_histograms, _uncapped_rows),
     ("timeline", _setup_histograms, _uncapped_rows),
     ("powercap", _setup_swept, _swept_rows),
     ("interconnect", _setup_pairs, _pair_rows),
+    ("heatmap", _setup_pairs, _pair_rows),
     ("health", _setup_histograms, _uncapped_rows),
+    ("gpu", _setup_gpu, _uncapped_rows),
 ]
 
 PAGE_NAMES = [name for name, _setup, _expected in PAGES]
@@ -290,8 +315,8 @@ def test_each_page_exports_the_rows_it_is_showing(page, setup, expected, recorde
 
 @pytest.mark.parametrize("page,setup,_expected", PAGES, ids=PAGE_NAMES)
 def test_every_page_exports_the_results_db_columns(page, setup, _expected, recorded):
-    """The promise the file makes is the same on all seven pages, so it is
-    asserted on all seven rather than on the one that happens to add columns."""
+    """The promise the file makes is the same on all nine pages, so it is
+    asserted on all nine rather than on the one that happens to add columns."""
     at = _run(page)
     setup(at)
 

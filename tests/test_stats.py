@@ -508,3 +508,96 @@ def test_pair_zero_note_is_none_when_every_row_has_both_readings():
 
 def test_pair_zero_note_is_none_for_no_rows():
     assert stats.pair_zero_note([], []) is None
+
+
+def _spread_frame():
+    return pd.DataFrame({
+        "node_name": ["a", "a", "a", "b", "c", "c"],
+        "v": [10.0, 20.0, 60.0, 5.0, 0.0, 0.0],
+    })
+
+
+def test_group_spread_gives_each_group_its_median_and_its_extremes():
+    rows, skipped = stats.group_spread(_spread_frame(), "node_name", "v")
+
+    by_name = {row["name"]: row for row in rows}
+    assert by_name["a"]["value"] == 20.0
+    assert (by_name["a"]["lo"], by_name["a"]["hi"]) == (10.0, 60.0)
+    assert by_name["a"]["samples"] == 3
+    assert skipped == 1
+
+
+def test_group_spread_takes_a_single_reading():
+    """A median and a min/max over one value are that value, which is a true
+    statement about the node. Only a dispersion estimate needs three."""
+    rows, _skipped = stats.group_spread(_spread_frame(), "node_name", "v")
+
+    single = next(row for row in rows if row["name"] == "b")
+    assert (single["value"], single["lo"], single["hi"]) == (5.0, 5.0, 5.0)
+    assert single["samples"] == 1
+
+
+def test_group_spread_skips_the_group_that_reported_nothing():
+    """Not ranked at 0: a minimum pinned to zero by a dead sensor would give
+    the node the same whisker as one that genuinely read zero."""
+    rows, skipped = stats.group_spread(_spread_frame(), "node_name", "v")
+
+    assert [row["name"] for row in rows] == ["a", "b"]
+    assert skipped == 1
+
+
+def test_group_spread_excludes_zero_readings_from_a_groups_statistics():
+    frame = pd.DataFrame({"node_name": ["a"] * 3, "v": [0.0, 10.0, 20.0]})
+    rows, _skipped = stats.group_spread(frame, "node_name", "v")
+
+    assert rows[0]["lo"] == 10.0
+    assert rows[0]["samples"] == 2
+
+
+def test_group_order_by_name_is_the_reset():
+    frame = _spread_frame()
+
+    assert stats.group_order(frame, "node_name") == ["a", "b", "c"]
+    assert stats.group_order(frame, "node_name", descending=True) == ["c", "b", "a"]
+
+
+def test_group_order_by_a_metric_ranks_on_its_median():
+    frame = _spread_frame()
+
+    ascending = stats.group_order(frame, "node_name", "v")
+    descending = stats.group_order(frame, "node_name", "v", descending=True)
+    # b's median is 5 and a's is 20; c has none.
+    assert ascending[:2] == ["b", "a"]
+    assert descending[:2] == ["a", "b"]
+
+
+def test_group_order_puts_the_groups_with_no_median_last():
+    """They cannot be placed among the sorted ones without inventing a value,
+    and dropping them would make the axis depend on the sort metric."""
+    order = stats.group_order(_spread_frame(), "node_name", "v")
+
+    assert order[-1] == "c"
+    assert len(order) == 3
+
+
+def test_arranged_follows_the_order_it_is_given():
+    rows = [{"name": "a"}, {"name": "b"}, {"name": "c"}]
+
+    assert [r["name"] for r in stats.arranged(rows, ["c", "a", "b"])] == [
+        "c", "a", "b"
+    ]
+
+
+def test_arranged_keeps_a_group_the_order_does_not_name():
+    """One order is built from one metric and applied to all of them, so a node
+    present for this metric and absent from that one is normal -- a dead
+    temperature sensor must not delete the node from its score chart."""
+    rows = [{"name": "a"}, {"name": "z"}, {"name": "b"}]
+
+    assert [r["name"] for r in stats.arranged(rows, ["b", "a"])] == ["b", "a", "z"]
+
+
+def test_arranged_without_an_order_changes_nothing():
+    rows = [{"name": "b"}, {"name": "a"}]
+
+    assert [r["name"] for r in stats.arranged(rows, [])] == ["b", "a"]

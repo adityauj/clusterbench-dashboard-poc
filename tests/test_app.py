@@ -33,12 +33,15 @@ from streamlit.testing.v1 import AppTest
 # same everywhere would be exactly the regression.
 PAGE_PATHS = [
     "views/histograms.py",
+    "views/cluster.py",
     "views/node.py",
     "views/correlation.py",
     "views/timeline.py",
     "views/powercap.py",
     "views/interconnect.py",
+    "views/heatmap.py",
     "views/health.py",
+    "views/gpu.py",
 ]
 
 # What lives on the second filter row: the switches that change how a

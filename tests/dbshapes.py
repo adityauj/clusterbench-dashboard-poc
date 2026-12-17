@@ -25,23 +25,28 @@ NO_ROWS_MSG = (
 )
 
 
-def partitions(cap_mode="no_cap", pairs_only=False):
+def partitions(cap_mode="no_cap", pairs_only=False, gpu_only=False):
     """Every partition in a slice, or a loud failure. Never a skip."""
-    found = db.get_partitions(cap_mode, pairs_only)
-    assert found, NO_ROWS_MSG.format(
-        mode=cap_mode, extra=", pairs_only=True" if pairs_only else ""
-    )
+    found = db.get_partitions(cap_mode, pairs_only, gpu_only)
+    extra = "".join([
+        ", pairs_only=True" if pairs_only else "",
+        ", gpu_only=True" if gpu_only else "",
+    ])
+    assert found, NO_ROWS_MSG.format(mode=cap_mode, extra=extra)
     return found
 
 
-def combination(cap_mode="no_cap", pairs_only=False, min_nodes=1):
+def combination(cap_mode="no_cap", pairs_only=False, gpu_only=False,
+                min_nodes=1):
     """A (partition, benchmark) pair that exists right now in that slice.
 
     min_nodes lets a caller demand a combination wide enough to rank, without
     naming one -- which partitions are wide changes as nodes are added.
     """
-    for partition in partitions(cap_mode, pairs_only):
-        for benchmark in db.get_benchmarks(cap_mode, (partition,), pairs_only):
+    for partition in partitions(cap_mode, pairs_only, gpu_only):
+        for benchmark in db.get_benchmarks(
+            cap_mode, (partition,), pairs_only, gpu_only
+        ):
             nodes = db.get_nodes(cap_mode, (partition,), (benchmark,))
             if len(nodes) >= min_nodes:
                 return partition, benchmark

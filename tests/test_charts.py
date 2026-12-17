@@ -1050,3 +1050,178 @@ def test_a_clipped_bar_does_not_overflow_the_colour_scale():
     """A value past the range would otherwise sample the scale beyond 1.0."""
     fig = charts.build_ranking(OVER_THE_TOP, "T", value_range=(0, 100))
     assert len(fig.data[0].marker.color) == 2
+
+
+def _bin_frame():
+    """Twelve values over three nodes, spread widely enough to land in
+    different bins: twelve values give ceil(sqrt(12)) = 4 bins."""
+    return pd.DataFrame({
+        "temperature_c": [
+            1.0, 2.0, 3.0,      # low bin
+            40.0, 41.0, 42.0,   # mid
+            80.0, 81.0, 82.0,   # mid-high
+            100.0, 100.0, 0.0,  # top, plus one unreported reading
+        ],
+        "node_name": [
+            "a", "b", "c", "a", "b", "c", "a", "b", "c", "a", "b", "c",
+        ],
+        "group": ["one"] * 6 + ["two"] * 6,
+    })
+
+
+def test_bin_edges_are_what_the_bars_were_drawn_on():
+    """The click handler and the builder have to agree on where a bar starts,
+    so they read the same function rather than each binning for themselves."""
+    frame = _bin_frame()
+    edges = charts.bin_edges(frame, "temperature_c")
+
+    assert len(edges) == charts.bin_count(len(frame)) + 1
+    fig = charts.build_distribution(frame, "temperature_c", "Temperature")
+    # Centres, so one fewer than the edges, and each mid-way between two.
+    assert len(fig.data[0].x) == len(edges) - 1
+    assert fig.data[0].x[0] == pytest.approx((edges[0] + edges[1]) / 2)
+
+
+def test_bin_rows_returns_the_readings_under_one_bar():
+    frame = _bin_frame()
+    rows = charts.bin_rows(frame, "temperature_c", 0)
+
+    # Bin 0 spans 0..25 on this frame: the zero and the three low values.
+    assert sorted(rows["temperature_c"]) == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_bin_rows_last_bar_owns_its_right_edge():
+    """numpy's own histogram closes the final bin, and the bars come from
+    numpy -- so the largest reading in the selection has to belong to the bar
+    it was drawn in rather than to no bar at all."""
+    frame = _bin_frame()
+    last = charts.bin_count(len(frame)) - 1
+    rows = charts.bin_rows(frame, "temperature_c", last)
+
+    # 100.0 is the frame's maximum and so sits exactly on the final edge. Half
+    # -open bins everywhere would place it in no bar at all.
+    assert list(rows["temperature_c"]).count(100.0) == 2
+    assert charts.bin_edges(frame, "temperature_c")[-1] == 100.0
+
+
+def test_bin_rows_outside_the_bins_is_empty_rather_than_an_error():
+    """A selection surviving a filter change is a normal state on a rerun."""
+    frame = _bin_frame()
+
+    assert charts.bin_rows(frame, "temperature_c", 99).empty
+    assert charts.bin_rows(frame, "temperature_c", -1).empty
+
+
+def test_bin_rows_narrows_to_the_clicked_overlay():
+    """With groups overlaid, one bar belongs to one of them."""
+    frame = _bin_frame()
+    both = charts.bin_rows(frame, "temperature_c", 0)
+    one = charts.bin_rows(
+        frame, "temperature_c", 0, group_column="group", group_name="one"
+    )
+
+    assert sorted(both["node_name"]) == ["a", "b", "c", "c"]
+    assert sorted(one["node_name"]) == ["a", "b", "c"]
+
+
+def test_bin_rows_rebins_when_zeros_are_hidden():
+    """The bars are recomputed over what remains when zeros are hidden (see
+    build_distribution), so the rows behind a bar have to be too -- otherwise
+    the panel lists the nodes of a bar that is not on screen."""
+    frame = _bin_frame()
+    rows = charts.bin_rows(frame, "temperature_c", 0, hide_zeros=True)
+
+    assert 0.0 not in list(rows["temperature_c"])
+
+
+def test_build_distribution_tags_each_overlaid_bar_with_its_group():
+    """What a click reads to know which overlay it hit. Without it the page
+    would have to infer the group from the trace's position in the figure,
+    which is a second silent copy of _groups' sort order."""
+    fig = charts.build_distribution(
+        _bin_frame(), "temperature_c", "Temperature", "group"
+    )
+
+    assert len(fig.data) == 2
+    assert set(fig.data[0].customdata) == {"one"}
+    assert set(fig.data[1].customdata) == {"two"}
+
+
+def test_build_distribution_leaves_a_single_distribution_untagged():
+    """None means "this chart has one distribution", which is what
+    charts.bin_rows reads as "every group"."""
+    fig = charts.build_distribution(_dist_df(SAMPLE), "temperature_c", "Temperature")
+
+    assert fig.data[0].customdata is None
+
+
+def _spread_rows():
+    return [
+        {"name": "a", "value": 10.0, "lo": 8.0, "hi": 30.0, "samples": 5},
+        {"name": "b", "value": 20.0, "lo": 19.0, "hi": 21.0, "samples": 3},
+    ]
+
+
+def test_build_node_bars_whiskers_run_to_the_real_min_and_max():
+    """Asymmetric on purpose: lo and hi are readings, not an interval around
+    the median, and a median rarely sits half-way between them."""
+    fig = charts.build_node_bars(_spread_rows(), "Temperature")
+
+    bar = fig.data[0]
+    assert bar.error_y.symmetric is False
+    assert list(bar.error_y.array) == [20.0, 1.0]        # hi - median
+    assert list(bar.error_y.arrayminus) == [2.0, 1.0]    # median - lo
+
+
+def test_build_node_bars_draws_the_order_it_was_given():
+    """Five charts sorting themselves independently would put one node in five
+    places and make reading down a column meaningless."""
+    rows = list(reversed(_spread_rows()))
+    fig = charts.build_node_bars(rows, "Temperature")
+
+    assert list(fig.data[0].x) == ["b", "a"]
+
+
+def test_build_node_bars_axis_starts_at_zero():
+    fig = charts.build_node_bars(_spread_rows(), "Temperature")
+
+    assert fig.layout.yaxis.rangemode == "tozero"
+    # Node names are strings like "h31-01"; a numeric axis would reorder them.
+    assert fig.layout.xaxis.type == "category"
+
+
+def test_build_node_bars_with_nothing_to_draw_keeps_a_labelled_panel():
+    fig = charts.build_node_bars([], "Temperature")
+
+    texts = [a.text for a in fig.layout.annotations]
+    assert charts.NO_DATA_TEXT in texts
+
+
+def test_build_pair_heatmap_hover_names_both_ends_of_the_link():
+    fig = charts.build_pair_heatmap(["a"], ["b"], [[1.5]], "Power Draw", " W")
+
+    trace = fig.data[0]
+    assert trace.type == "heatmap"
+    assert "%{x}" in trace.hovertemplate and "%{y}" in trace.hovertemplate
+    assert " W" in trace.hovertemplate
+    # An unmeasured cell must not offer a hover at all: "no link here" is not
+    # the same statement as "this link measured 0".
+    assert trace.hoverongaps is False
+
+
+def test_build_pair_heatmap_labels_a_small_grid_and_not_a_large_one():
+    names = [f"n{i:03d}" for i in range(charts.HEATMAP_TICK_LIMIT + 1)]
+    small = charts.build_pair_heatmap(["a"], ["b"], [[1.0]], "Power Draw")
+    large = charts.build_pair_heatmap(
+        names, names, [[None] * len(names) for _ in names], "Power Draw"
+    )
+
+    assert small.layout.xaxis.showticklabels is True
+    assert large.layout.xaxis.showticklabels is False
+
+
+def test_build_pair_heatmap_with_no_measured_cell_says_why():
+    fig = charts.build_pair_heatmap([], [], [], "Temperature")
+
+    texts = [a.text for a in fig.layout.annotations]
+    assert any(charts.NO_DATA_TEXT in text for text in texts)

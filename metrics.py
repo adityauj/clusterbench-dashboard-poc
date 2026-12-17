@@ -1,7 +1,7 @@
 """The metric list every page shares.
 
 Pure data: no Streamlit, no Plotly, no database, in the manner of stats.py.
-This lived inside views/distributions.py while there was one page; six pages
+This lived inside views/distributions.py while there was one page; nine pages
 cannot each own their own copy without drifting apart on labels and order.
 """
 

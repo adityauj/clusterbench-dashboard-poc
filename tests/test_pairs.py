@@ -83,3 +83,73 @@ def test_endpoints_counts_each_row_at_both_of_its_ends():
 def test_endpoints_returns_only_the_node_and_value_columns():
     out = pairs.endpoints(pairs.split(_frame(["a,b"])), "v")
     assert list(out.columns) == ["node", "v"]
+
+
+def _pair_frame(links, values):
+    """A frame already split into endpoints, as pairs.split would leave it."""
+    return pairs.split(pd.DataFrame({
+        "node_name": links, "v": [float(v) for v in values],
+    }))
+
+
+def test_matrix_puts_a_link_in_one_cell_and_leaves_its_mirror_empty():
+    """A link is undirected (see split), so drawing both cells would say
+    there were two links where the collector measured one."""
+    x_labels, y_labels, z, filled = pairs.matrix(_pair_frame(["a,b"], [5.0]), "v")
+
+    assert (x_labels, y_labels) == (["a"], ["b"])
+    assert z == [[5.0]]
+    assert filled == 1
+
+
+def test_matrix_axes_carry_only_the_names_that_appear_on_that_side():
+    """An axis holding nodes that never took its side of a link would add rows
+    and columns that cannot ever hold a cell."""
+    frame = _pair_frame(["a,b", "b,c"], [1.0, 2.0])
+    x_labels, y_labels, _z, _filled = pairs.matrix(frame, "v")
+
+    # The endpoints are sorted, so b is the second node of one link and the
+    # first of the other, and c never leads.
+    assert x_labels == ["a", "b"]
+    assert y_labels == ["b", "c"]
+
+
+def test_matrix_cell_is_the_median_of_that_links_readings():
+    frame = _pair_frame(["a,b", "a,b", "a,b"], [10.0, 20.0, 60.0])
+    _x, _y, z, filled = pairs.matrix(frame, "v")
+
+    assert z == [[20.0]]
+    assert filled == 1
+
+
+def test_matrix_ignores_the_readings_that_were_never_taken():
+    """A zero is "no reading was reported" here as everywhere else, so it must
+    not drag a link's median down towards it."""
+    frame = _pair_frame(["a,b", "a,b"], [0.0, 40.0])
+    _x, _y, z, _filled = pairs.matrix(frame, "v")
+
+    assert z == [[40.0]]
+
+
+def test_matrix_of_a_metric_nothing_reported_is_an_empty_grid():
+    """The normal case for some metrics rather than an exotic one:
+    temperature_c read 0 on every pair row in every partition on 2026-08-18.
+    An empty grid says "not measured"; a grid of zeros would say "measured 0"."""
+    frame = _pair_frame(["a,b", "c,d"], [0.0, 0.0])
+
+    assert pairs.matrix(frame, "v") == ([], [], [], 0)
+
+
+def test_matrix_of_an_empty_frame_is_an_empty_grid():
+    assert pairs.matrix(_pair_frame([], []), "v") == ([], [], [], 0)
+
+
+def test_matrix_leaves_unmeasured_cells_as_gaps():
+    """z carries None, not 0, where no link was measured -- the heatmap draws
+    those as gaps with no hover, so the emptiness cannot be read as a zero."""
+    frame = _pair_frame(["a,b", "c,d"], [1.0, 2.0])
+    x_labels, y_labels, z, filled = pairs.matrix(frame, "v")
+
+    assert (len(x_labels), len(y_labels)) == (2, 2)
+    assert filled == 2
+    assert sum(cell is None for row in z for cell in row) == 2

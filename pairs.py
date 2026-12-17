@@ -81,3 +81,51 @@ def endpoints(pair_df, value_column):
         for end in (NODE_A, NODE_B)
     ]
     return pd.concat(both, ignore_index=True)
+
+
+def matrix(pair_df, value_column):
+    """One measured link per cell: (x_labels, y_labels, z, filled).
+
+    x is node_a and y is node_b. Those are the *sorted* endpoints (see
+    split), so every link lands in the half of the grid where the first name
+    sorts before the second and the mirror cell is always empty -- a link is
+    undirected, and drawing it twice would say there were two.
+
+    The axes carry only the names that actually appear on their own side of a
+    link, not every node in the partition: a node that never took the second
+    position adds a row that cannot hold a cell. Measured 2026-08-18 on
+    cpu/OSU, 290 links: 246 x-labels and 254 y-labels rather than 305 by 305.
+
+    A cell is the median of that link's real readings, zeros excluded, for the
+    reason stats._usable records. A link whose every reading on this metric is
+    zero has no median and stays empty -- so a metric nothing reported reads
+    as an empty grid rather than as a grid of zeros. temperature_c is exactly
+    that on every pair row in every partition (2026-08-18).
+
+    z is y-major, as Plotly's heatmap wants it, holding None wherever no link
+    was measured. `filled` counts the cells that are not None, which is what
+    lets the caller state how sparse the grid is rather than leaving the
+    reader to infer it: this matrix is sparse by nature. OSU measures
+    neighbouring pairs, so 290 links over a 246x254 grid is 0.46% filled and
+    the cells sit near one diagonal -- grid area grows with the square of the
+    node count while measured pairs grow linearly, so it gets emptier as the
+    cluster grows, not fuller.
+    """
+    if pair_df.empty:
+        return [], [], [], 0
+
+    values = pd.to_numeric(pair_df[value_column], errors="coerce")
+    real = pair_df[values.notna() & (values != 0)]
+    if real.empty:
+        return [], [], [], 0
+
+    medians = real.groupby([NODE_A, NODE_B])[value_column].median()
+    x_labels = sorted(medians.index.get_level_values(0).unique())
+    y_labels = sorted(medians.index.get_level_values(1).unique())
+    x_at = {name: i for i, name in enumerate(x_labels)}
+    y_at = {name: i for i, name in enumerate(y_labels)}
+
+    z = [[None] * len(x_labels) for _ in y_labels]
+    for (node_a, node_b), value in medians.items():
+        z[y_at[node_b]][x_at[node_a]] = float(value)
+    return x_labels, y_labels, z, int(medians.size)

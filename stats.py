@@ -351,3 +351,84 @@ def zero_note(summary, shown=True):
         f"{summary['zero_count']:,} of {summary['total']:,} rows read 0 — "
         f"{fate}, excluded from the statistics."
     )
+
+
+def group_spread(frame, group_column, metric_column):
+    """Every group's median, with the extremes it sits between.
+
+    Returns (rows, skipped). rows is a list of
+    {"name", "value", "lo", "hi", "samples"} in name order -- deliberately
+    not in drawing order, because the Cluster page draws all five metrics on
+    one shared node order chosen by the reader, so the ordering decision is
+    the page's and not this function's.
+
+    `value` is the median and lo/hi the extremes, all over the readings that
+    are real: a zero is "no reading was reported" everywhere else in this
+    module, and a minimum pinned to 0 by a dead sensor would give every node
+    in the partition the same whisker. A group whose every reading is zero
+    therefore has no median at all and is counted in `skipped` rather than
+    ranked at 0 -- see rank_by_deviation, which counts the same case the same
+    way.
+
+    One reading is enough here, unlike rank_by_fluctuation: a median and a
+    min/max over a single value are that value, which is a true statement
+    about the node. It is only a *dispersion* estimate that needs three.
+    """
+    rows = []
+    skipped = 0
+    for name, values in _usable(frame, group_column, metric_column):
+        summary = metric_stats(values) if values.size else None
+        if summary is None or summary["median"] is None:
+            skipped += 1
+            continue
+        rows.append({
+            "name": name,
+            "value": summary["median"],
+            "lo": summary["lo"],
+            "hi": summary["hi"],
+            "samples": int(values.size),
+        })
+    return rows, skipped
+
+
+def group_order(frame, group_column, metric_column=None, descending=False):
+    """The order to draw a page's groups in, as a list of names.
+
+    metric_column=None orders by name, which is the order an axis has when
+    nobody has asked for another one -- so it is also the reset. Otherwise the
+    order is by that metric's median, which is what makes a sort control able
+    to reorder every chart on a page at once instead of each chart sorting
+    itself: the same node has to sit in the same place on all of them, or
+    reading down a column stops being about one node.
+
+    Groups with no median on the sort metric -- every reading zero -- come
+    last, in name order. They cannot be placed among the sorted ones without
+    inventing a value for them, and leaving them out would make the axis of
+    every chart depend on which metric the reader happened to sort by.
+    """
+    names = sorted(frame[group_column].dropna().unique())
+    if metric_column is None:
+        return sorted(names, reverse=descending)
+
+    rows, _skipped = group_spread(frame, group_column, metric_column)
+    rows.sort(key=lambda row: row["value"], reverse=descending)
+    ordered = [row["name"] for row in rows]
+    ranked = set(ordered)
+    return ordered + [name for name in names if name not in ranked]
+
+
+def arranged(rows, order):
+    """`rows` in `order`, with anything `order` does not name after it, by name.
+
+    Not a plain sort by an index lookup: `order` is built from one metric and
+    applied to all of them, so a group present here and absent from `order`
+    is the normal case rather than an error -- a node whose temperature sensor
+    is dead still has a benchmark score, and it must not silently vanish from
+    the chart of the metric it does have.
+    """
+    if not order:
+        return list(rows)
+    at = {name: index for index, name in enumerate(order)}
+    return sorted(
+        rows, key=lambda row: (at.get(row["name"], len(at)), str(row["name"]))
+    )
