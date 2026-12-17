@@ -1,6 +1,16 @@
 import streamlit as st
 
+import gate
+
 st.set_page_config(page_title="HPC Regression Dashboard", layout="wide")
+
+# Nothing below runs for a visitor who is not signed in, or who has not yet
+# replaced a password an admin set for them. The user is re-read from the
+# account store on every run, so a revoked session or a deleted account takes
+# effect on that user's next click.
+gate.require_users_store()
+user = gate.require_login()
+gate.account_menu(user)
 
 # All ten pages, in the order the reader works through them: what the whole
 # partition looks like as a distribution, then node by node, then one node,
@@ -8,19 +18,17 @@ st.set_page_config(page_title="HPC Regression Dashboard", layout="wide")
 # then the links between them -- ranked, then as a matrix -- then the worklist
 # to drill down from, and last the same triage one level in, between the GPUs
 # inside a single node.
-pg = st.navigation(
-    [
-        st.Page("views/histograms.py", title="Histograms", default=True),
-        st.Page("views/cluster.py", title="Cluster"),
-        st.Page("views/node.py", title="Node"),
-        st.Page("views/correlation.py", title="Correlation"),
-        st.Page("views/timeline.py", title="Timeline"),
-        st.Page("views/powercap.py", title="Powercap"),
-        st.Page("views/interconnect.py", title="Interconnect"),
-        st.Page("views/heatmap.py", title="Heatmap"),
-        st.Page("views/health.py", title="Health"),
-        st.Page("views/gpu.py", title="GPU"),
-    ],
-    position="top",
-)
+pages = [
+    st.Page("views/histograms.py", title="Histograms", default=True),
+    st.Page("views/cluster.py", title="Cluster"),
+    st.Page("views/node.py", title="Node"),
+    st.Page("views/correlation.py", title="Correlation"),
+    st.Page("views/timeline.py", title="Timeline"),
+    st.Page("views/powercap.py", title="Powercap"),
+    st.Page("views/interconnect.py", title="Interconnect"),
+    st.Page("views/heatmap.py", title="Heatmap"),
+    st.Page("views/health.py", title="Health"),
+    st.Page("views/gpu.py", title="GPU"),
+]
+pg = st.navigation(pages, position="top")
 pg.run()
