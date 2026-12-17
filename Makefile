@@ -5,7 +5,7 @@ PORT ?= 8501
 # Python has no compile step; `check` is the closest equivalent — it byte-compiles
 # every source file so syntax errors surface without starting the app.
 SOURCES := app.py config.py db.py charts.py export.py filters.py gpu.py health.py jobs.py metrics.py \
-           pairs.py panels.py stats.py \
+           pairs.py panels.py source.py stats.py \
            views/histograms.py views/cluster.py views/node.py views/correlation.py \
            views/timeline.py views/powercap.py views/interconnect.py views/heatmap.py \
            views/health.py views/gpu.py
@@ -55,8 +55,8 @@ smoke: ## Boot the server and verify it serves a browser-style request
 check: ## Byte-compile every source file to catch syntax errors
 	$(PY) -m py_compile $(SOURCES)
 
-install: ## Install pinned dependencies into $(VENV)
-	$(PY) -m pip install -r requirements.txt
+install: ## Install pinned runtime and test dependencies into $(VENV)
+	$(PY) -m pip install -r requirements-dev.txt
 
 clean: ## Remove __pycache__ and pytest caches
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +
