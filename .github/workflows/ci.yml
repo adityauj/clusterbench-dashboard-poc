@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: DB-free tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt
+      # results.db is never committed, so CI runs only the suites that need
+      # no real data. `make test` against the real database stays local.
+      - run: make check test-nodb PY=python
+
+  container:
+    name: Image, smoke, S3 and Apptainer
+    runs-on: ubuntu-24.04
+    needs: tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - run: docker build -t cbdash:ci .
+      - run: scripts/ci/smoke.sh cbdash:ci
+      - run: scripts/ci/preflight-failures.sh cbdash:ci
+      - run: scripts/ci/s3.sh cbdash:ci
+      - uses: eWaterCycle/setup-apptainer@v2
+      - run: scripts/ci/apptainer.sh cbdash:ci
