@@ -1,0 +1,18 @@
+# Nothing but the app reaches the image. Databases in particular never do --
+# not results.db, not users.db, not a fixture.
+*.db
+*.db-wal
+*.db-shm
+*.duckdb
+.git
+.github
+.superpowers
+.pytest_cache
+.venv
+venv
+__pycache__
+docs
+scripts
+tests
+conftest.py
+compose.yaml

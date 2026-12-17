@@ -9,12 +9,12 @@ SOURCES := app.py auth.py config.py db.py charts.py export.py filters.py gate.py
            views/histograms.py views/cluster.py views/node.py views/correlation.py \
            views/timeline.py views/powercap.py views/interconnect.py views/heatmap.py \
            views/health.py views/gpu.py views/users.py \
-           scripts/make_fixture_db.py
+           scripts/make_fixture_db.py docker/healthcheck.py
 
 SMOKE_PORT ?= 8599
 
 .DEFAULT_GOAL := all
-.PHONY: all test serve smoke check install clean help
+.PHONY: all test serve smoke image check install clean help
 
 all: check test ## Byte-compile the sources, then run the tests
 
@@ -52,6 +52,9 @@ smoke: ## Boot the server and verify it serves a browser-style request
 	        echo "smoke FAILED: got HTTP '$$code'"; \
 	        echo "--- server log ---"; cat /tmp/smoke-$(SMOKE_PORT).log; exit 1; \
 	    fi
+
+image: ## Build the container image locally (needs docker)
+	docker build -t clusterbench-dashboard:dev .
 
 check: ## Byte-compile every source file to catch syntax errors
 	$(PY) -m py_compile $(SOURCES)
