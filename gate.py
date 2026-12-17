@@ -216,3 +216,13 @@ def require_data_source():
             "In a container, mount its directory at /data."
         )
         st.stop()
+
+
+def require_admin():
+    """The signed-in admin, or an error and a stopped run. The Users page
+    calls this itself, so reaching it by URL as a viewer gets nothing."""
+    user = current_user()
+    if user is None or user.role != "admin":
+        st.error("Only an admin can manage users.")
+        st.stop()
+    return user

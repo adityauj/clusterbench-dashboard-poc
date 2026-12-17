@@ -32,5 +32,9 @@ pages = [
     st.Page("views/health.py", title="Health"),
     st.Page("views/gpu.py", title="GPU"),
 ]
+# Only admins get the account page. views/users.py re-checks the role itself,
+# so reaching it by URL as a viewer shows an error rather than the page.
+if user.role == "admin":
+    pages.append(st.Page("views/users.py", title="Users"))
 pg = st.navigation(pages, position="top")
 pg.run()

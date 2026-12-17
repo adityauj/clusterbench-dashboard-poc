@@ -8,7 +8,7 @@ SOURCES := app.py auth.py config.py db.py charts.py export.py filters.py gate.py
            pairs.py panels.py source.py stats.py \
            views/histograms.py views/cluster.py views/node.py views/correlation.py \
            views/timeline.py views/powercap.py views/interconnect.py views/heatmap.py \
-           views/health.py views/gpu.py \
+           views/health.py views/gpu.py views/users.py \
            scripts/make_fixture_db.py
 
 SMOKE_PORT ?= 8599
