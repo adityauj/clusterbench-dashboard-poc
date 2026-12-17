@@ -3,7 +3,10 @@ from datetime import datetime, time, timezone
 import duckdb
 import streamlit as st
 
+# RESULTS_DB_PATH is a local path or an s3:// location; source.local_path turns
+# either into a file DuckDB can open. Tests patch db.RESULTS_DB_PATH directly.
 from config import RESULTS_DB_PATH
+import source
 
 # "Not power-capped" means no cap was applied, however the collector recorded
 # it. Rows written before ~2026-01-30 leave both cap columns NULL; rows written
@@ -206,7 +209,7 @@ def get_rows(cap_mode, partitions, benchmarks, nodes=None, power_caps=None,
         FROM results
         WHERE {' AND '.join(where)}
     """
-    with duckdb.connect(RESULTS_DB_PATH, read_only=True) as con:
+    with duckdb.connect(source.local_path(RESULTS_DB_PATH), read_only=True) as con:
         return con.execute(sql, params).fetchdf()
 
 
@@ -229,7 +232,7 @@ def _distinct(cap_mode, column, filters, extra=None):
         f"SELECT DISTINCT {column} FROM results "
         f"WHERE {' AND '.join(where)} ORDER BY 1"
     )
-    with duckdb.connect(RESULTS_DB_PATH, read_only=True) as con:
+    with duckdb.connect(source.local_path(RESULTS_DB_PATH), read_only=True) as con:
         return [r[0] for r in con.execute(sql, params).fetchall()]
 
 

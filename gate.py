@@ -12,12 +12,15 @@ A cookie write is queued in st.session_state (PENDING_KEY) and mounted on the
 *next* run: the run that signs someone in ends with st.rerun(), and anything
 mounted in a run that reruns may never reach the browser.
 """
+import os
 import sqlite3
 
 import streamlit as st
 
 import auth
 import config
+import db
+import source
 
 TOKEN_KEY = "auth_token"
 COOKIE_CHECKED_KEY = "auth_cookie_checked"
@@ -185,3 +188,31 @@ def _change_password_form(user, prefix):
         return
     # change_password ended every session of this user, this one included.
     _start_session(user)
+
+
+def require_data_source():
+    """Stop with a named error when the results database cannot be had, and
+    warn when an S3 refresh failed and the pages show an older copy.
+
+    The warning state is per process, so every viewer sees it -- which is
+    accurate: every viewer is looking at the same stale copy.
+    """
+    location = db.RESULTS_DB_PATH
+    if source.is_s3(location):
+        try:
+            source.local_path(location)
+        except source.SourceError as exc:
+            st.error(f"Could not load the results database from {location}: {exc}")
+            st.stop()
+        status = source.status(location)
+        if status.last_error:
+            st.warning(
+                f"Refresh failed: {status.last_error}. "
+                f"Showing data fetched {status.fetched_at}."
+            )
+    elif not os.path.exists(location):
+        st.error(
+            f"Results database not found at {location}. "
+            "In a container, mount its directory at /data."
+        )
+        st.stop()

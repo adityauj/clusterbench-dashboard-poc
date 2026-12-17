@@ -11,6 +11,8 @@ st.set_page_config(page_title="HPC Regression Dashboard", layout="wide")
 gate.require_users_store()
 user = gate.require_login()
 gate.account_menu(user)
+# After the menu, so a user facing a broken data source can still log out.
+gate.require_data_source()
 
 # All ten pages, in the order the reader works through them: what the whole
 # partition looks like as a distribution, then node by node, then one node,
